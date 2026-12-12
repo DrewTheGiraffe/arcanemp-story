@@ -51,6 +51,12 @@ pre-`1.0.0` policy documented in [COMPATIBILITY.md](COMPATIBILITY.md#version-pol
 
 ### Fixed
 
+- A listener that throws on an event a Foundations resource raises is now logged instead of becoming an
+  unhandled rejection charged to that resource. `Events.emit` returns a promise that rejects when a handler
+  fails, and `hmp-banking`, `hmp-shops`, `hmp-business` and `hmp-jobs` wrapped it in a `try` that never saw
+  the rejection, while `hmp-activities`, `hmp-beasts`, `hmp-blips`, `hmp-duels`, `hmp-emotes`, `hmp-houses`,
+  `hmp-interact`, `hmp-loot`, `hmp-npcs`, `hmp-pvp`, `hmp-spells` and the expeditions, gauntlet, house wars
+  and racing gamemodes did not handle it at all. Handlers still run at once, as before.
 - `hmp-inventory` no longer fails an add, remove, move or use that it has already committed when an
   `hmp:inventory:changed` or `hmp:inventory:used` listener throws. The host rejects `Events.emit` when a
   handler fails, and the rejection reached the caller after the items had moved: a bank withdrawal then
