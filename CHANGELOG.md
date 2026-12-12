@@ -89,6 +89,12 @@ pre-`1.0.0` policy documented in [COMPATIBILITY.md](COMPATIBILITY.md#version-pol
 
 ### Fixed
 
+- `hmp-beasts` keeps every change to a bag that is read from the database. A bag no player holds is read
+  for each call, and two calls that read it together each changed their own copy and saved it whole, so
+  the last save won: two `bag.give` calls for an offline character kept one beast, and a beast caught
+  while the player's bag was still loading was lost at the next save. Calls that read the same bag at the
+  same time now share one copy, so each save carries every change before it. A beast caught while the bag
+  loads is stored once, also when the bag is adopted from the game, and stays in the player's bag.
 - `hmp-core` no longer deletes a character that is still loading. `characters.delete` only refused a
   character claimed by another session or already active, and a load claims the character before it sets
   it, so a delete sent right after a select went through: the load then finished and the player played a
