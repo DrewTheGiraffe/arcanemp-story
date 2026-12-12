@@ -146,6 +146,10 @@ account and fails if the employer lacks funds. `source: "system"` explicitly iss
 instead. New hires start their first pay interval at hire time; the scheduler checks due payroll once
 per minute. Set `requireDuty: false` for jobs that should pay offline employees.
 
+While the employer's account does not cover a salary, the scheduler waits without writing to the bank
+ledger and pays within a minute of the top-up. A transfer that fails for another reason is tried again at
+most once per pay interval.
+
 Payroll uses stable bank transaction references, but the final bank transfer and employment pay
 timestamp live in separate resources and cannot share one database transaction. The bank ledger
 prevents duplicate money movement; job audit history makes recovery reviewable if the process stops

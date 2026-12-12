@@ -89,6 +89,13 @@ pre-`1.0.0` policy documented in [COMPATIBILITY.md](COMPATIBILITY.md#version-pol
 
 ### Fixed
 
+- `hmp-jobs` pays a salary again once an employer short of Galleons is topped up. The scheduler builds one
+  bank reference per pay period, and `hmp-banking` keeps a reference whose transfer failed as failed and
+  refuses it from then on, so every later run of that period failed with "already been used" and the
+  employee was never paid again. The scheduler now checks that the employer's account covers the salary
+  before it writes to the ledger, so a short account adds no failed rows and the salary goes out within a
+  minute of the top-up. A period whose transfer still failed moves on to a new attempt reference (`:r1`,
+  `:r2`, ...), at most once per pay interval; a completed one still replays, so nobody is paid twice.
 - A listener that throws on an event a Foundations resource raises is now logged instead of becoming an
   unhandled rejection charged to that resource. `Events.emit` returns a promise that rejects when a handler
   fails, and `hmp-banking`, `hmp-shops`, `hmp-business` and `hmp-jobs` wrapped it in a `try` that never saw

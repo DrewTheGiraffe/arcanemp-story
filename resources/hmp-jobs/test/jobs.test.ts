@@ -60,6 +60,8 @@ function setup() {
     const answer = async (_player: Player, request: unknown) => { uiRequests.push(request); return uiAnswers.shift() ?? null; };
     const accounts = new Map<string, HmpBankAccount>();
     const transactions: HmpBankTransaction[] = [];
+    let ledgerReads = 0;
+    let transfersFail = false;
     const key = (characterId: number, jobId: string) => `${characterId}:${jobId}`;
     const copy = (employment: HmpEmployment) => ({ ...employment });
 
@@ -126,7 +128,15 @@ function setup() {
             },
         },
         transactions: {
+            async get(reference: string) { ledgerReads++; return transactions.find((entry) => entry.reference === reference) || null; },
             async transfer(from: HmpBankAccount, to: HmpBankAccount, amount: number, options: { reference: string; resource: string; memo: string; metadata: Record<string, unknown> }) {
+                const used = transactions.find((entry) => entry.reference === options.reference);
+                if (used?.status === "completed") return used;
+                if (used) throw Object.assign(new Error(`Transaction reference '${options.reference}' has already been used.`), { code: "HMP_BANK_REFERENCE" });
+                if (transfersFail || from.balance < amount) {
+                    transactions.push({ id: nextTransaction++, reference: options.reference, type: "transfer", actorCharacterId: null, fromAccountId: from.id, toAccountId: to.id, currency: "galleons", amount, memo: options.memo, metadata: options.metadata, resource: options.resource, status: "failed", error: "bank account has insufficient funds", createdAt: new Date(clock), appliedAt: null, completedAt: null });
+                    throw Object.assign(new Error("bank account has insufficient funds"), { code: "HMP_BANK_FUNDS" });
+                }
                 from.balance -= amount; to.balance += amount;
                 const transaction: HmpBankTransaction = { id: nextTransaction++, reference: options.reference, type: "transfer", actorCharacterId: null, fromAccountId: from.id, toAccountId: to.id, currency: "galleons", amount, memo: options.memo, metadata: options.metadata, resource: options.resource, status: "completed", error: "", createdAt: new Date(clock), appliedAt: new Date(clock), completedAt: new Date(clock) };
                 transactions.push(transaction); return transaction;
@@ -158,7 +168,14 @@ function setup() {
         clearInterval: (() => undefined) as never,
     });
 
-    return { service, player, employments, audit, groups, interactions, organizations, emitted, accounts, transactions, uiRequests, uiAnswers, advance(milliseconds: number) { clock += milliseconds; } };
+    return { service, player, employments, audit, groups, interactions, organizations, emitted, accounts, transactions, uiRequests, uiAnswers,
+        advance(milliseconds: number) { clock += milliseconds; },
+        ledgerReads: () => ledgerReads,
+        failTransfers(value: boolean) { transfersFail = value; },
+        failedTransaction(reference: string) {
+            transactions.push({ id: nextTransaction++, reference, type: "transfer", actorCharacterId: null, fromAccountId: 1, toAccountId: 2, currency: "galleons", amount: 25, memo: "", metadata: {}, resource: "hmp-jobs", status: "failed", error: "", createdAt: new Date(clock), appliedAt: null, completedAt: null });
+        },
+    };
 }
 
 test("normalizes jobs, cumulative grades, payroll and duty points", () => {
@@ -235,6 +252,67 @@ test("pays funded salaries only when due and on duty", async () => {
     assert.strictEqual(state.accounts.get("personal:12")?.balance, 25);
     assert.ok(state.audit.some((entry) => entry.action === "paid"));
     assert.strictEqual((await state.service.payroll.run("professor")).length, 0);
+});
+
+test("leaves the ledger alone while the employer is short and pays after the top-up", async () => {
+    const state = setup();
+    await state.service.start();
+    state.service.jobs.register(definition());
+    await state.service.employment.hire(state.player, "professor", 5, { resource: "test" });
+    await state.service.duty.set(state.player, "professor", true);
+    state.accounts.get("organization:hogwarts")!.balance = 10;
+    for (let tick = 0; tick < 30; tick++) {
+        state.advance(60_000);
+        assert.strictEqual((await state.service.payroll.run("professor")).length, 0);
+    }
+    assert.strictEqual(state.transactions.length, 0);
+    state.accounts.get("organization:hogwarts")!.balance = 500;
+    state.advance(60_000);
+    const paid = await state.service.payroll.run("professor");
+    assert.strictEqual(paid.length, 1);
+    assert.strictEqual(state.accounts.get("personal:12")?.balance, 25);
+    assert.doesNotMatch(paid[0].transaction.reference, /:r\d+$/);
+});
+
+test("retries a failed salary transfer once per pay interval", async () => {
+    const state = setup();
+    await state.service.start();
+    const job = definition();
+    state.service.jobs.register({ ...job, payroll: { ...job.payroll, intervalMs: 600_000 } });
+    await state.service.employment.hire(state.player, "professor", 5, { resource: "test" });
+    await state.service.duty.set(state.player, "professor", true);
+    state.failTransfers(true);
+    state.advance(600_000);
+    for (let tick = 0; tick < 30; tick++) {
+        assert.strictEqual((await state.service.payroll.run("professor")).length, 0);
+        state.advance(60_000);
+    }
+    assert.strictEqual(state.transactions.length, 3);
+    state.failTransfers(false);
+    const paid = await state.service.payroll.run("professor");
+    assert.strictEqual(paid.length, 1);
+    assert.match(paid[0].transaction.reference, /:r3$/);
+    assert.strictEqual(state.accounts.get("personal:12")?.balance, 25);
+    state.advance(600_000);
+    const next = await state.service.payroll.run("professor");
+    assert.strictEqual(next.length, 1);
+    assert.doesNotMatch(next[0].transaction.reference, /:r\d+$/);
+});
+
+test("finds the next payroll attempt after a restart in a few reads", async () => {
+    const state = setup();
+    await state.service.start();
+    state.service.jobs.register(definition());
+    const employment = await state.service.employment.hire(state.player, "professor", 5, { resource: "test" });
+    await state.service.duty.set(state.player, "professor", true);
+    const due = new Date(employment.lastPaidAt!).getTime() + 60_000;
+    const base = `jobpay:professor:12:${Math.floor(due / 1000).toString(36)}`;
+    for (let attempt = 0; attempt < 1_000; attempt++) state.failedTransaction(attempt ? `${base}:r${attempt.toString(36)}` : base);
+    state.advance(60_000);
+    const before = state.ledgerReads();
+    const paid = await state.service.payroll.run("professor");
+    assert.strictEqual(paid[0]?.transaction.reference, `${base}:r${(1_000).toString(36)}`);
+    assert.ok(state.ledgerReads() - before <= 24, `${state.ledgerReads() - before} reads`);
 });
 
 test("caps hiring, grade changes and dismissal below the actor's own grade", async () => {
