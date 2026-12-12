@@ -20,6 +20,7 @@ Create `data/hmp-doors.json` or copy the supplied example:
   "shareUnlocks": false,
   "gateSchedule": "local",
   "heldGates": {},
+  "arithmancy": { "share": "off" },
   "rules": [
     { "priority": 1000, "action": "allow", "doors": "*" },
     { "priority": 500, "action": "deny", "doors": ["BP_Door_Headmaster"] },
@@ -65,7 +66,9 @@ that is not a lock. `lock` actively locks, calling the game's own `ALockable::Lo
 A `doors` entry holding `/` or `:` matches the actor's full asset path; anything else matches its name.
 Prefer a path whenever `list` shows the name more than once — a bare name locks *every* placement carrying
 it. Get the path from `/doors list`, which echoes the nearest five doors into chat with each path on its
-own line, because the F8 console cannot be copied from. Every match still goes to the console and to
+own line, because the F8 console cannot be copied from. On ArcaneMP `1.18` or newer the nearest door's path
+also goes to the clipboard through `Game.setClipboard`, and chat says so, or that another program held the
+clipboard. Every match still goes to the console and to
 `logs/HogwartsMP.log`, so widen the radius and read there when five is not enough.
 
 `lock` needs explicit doors or gates: it is rejected on a `locks` or `alohomora` target, and on `"*"`. A
@@ -190,6 +193,37 @@ rest of the policy without it and leaves its Arithmancy doors to the game. `held
 `gatesheld` need `1.10` for the server `Gates` builtin. On an
 older host `hmp-doors` logs a warning for `heldGates` at startup and the commands say they are unavailable.
 
+### Solved Arithmancy doors
+
+A player who solves an Arithmancy door opens it in their own game only. `"arithmancy": { "share": "session" }`
+holds it open for every player through the server's `Gates.set` (its `open` axis, under the door's path name)
+until `hmp-doors` stops; `"off"`, the default, leaves each solve in the solver's game. Nothing survives a
+restart: `hmp-doors` has no server-wide storage to keep a solve in.
+
+The solve is reported by the solver's own game, so a modified client can claim one, and the server never sees
+the gate. A claim is therefore taken only for a path name whose actor is named after the game's
+`BP_Arithmancy_Door` class (the reported actor name is ignored, and a path with control characters refused),
+at most one per account every 10 seconds and 16 per account, a report confirming a door already shared
+included. It is refused for a gate any `deny` or
+`lock` rule covers, for any player: one naming its actor or path name, or a `"gates": "*"` rule whose `kind`
+takes in `arithmancyDoor` or that has none. It is refused too for a gate already held locked, open or closed
+under its path or actor name. The host cannot close an Arithmancy door, and holds any gate but a portcullis
+"locked" as closed, so a `closed` or `locked` hold on one has no visible effect: it only keeps the door from being
+shared. A `gateset` on a shared door ends the share. Under the share's own path the staff hold replaces it; under
+the actor name or the path in another case, `hmp-doors` lets go of the share's open hold first, so the door
+follows the staff hold alone. A stop lets go only of the open holds
+still exactly as they were shared. Names and paths are compared in any case for all of this. Each shared door is
+logged with its solver and account.
+
+The server has no list of the world's gates to check a path against, so a made-up path that matches the name
+is held like a real one. At most 64 shares are held at once. When the table is full, a new share takes the
+place of the oldest one that only one account reported (no later claim of the same path from another account),
+or of the oldest share when every one was reported twice. A newly solved door is therefore always shared, though
+accounts claiming made-up paths can push a real one out, which then shuts again as it next streams in.
+
+Sharing needs ArcaneMP `1.17` or newer for the `gateSolved` event. An older host never reports a solve; asked
+to share without the server `Gates` builtin, `hmp-doors` logs a warning at startup.
+
 ## API
 
 Server exports:
@@ -233,7 +267,7 @@ the host reports it. The nearby/open actions are diagnostics, not durable policy
 false outside testing if script APIs are the only desired management surface.
 
 `gates` lists every loaded gate, or those within the radius, with its kind and state; the nearest five go to
-chat with their path names. `gate` drives matching gates on your own client only, until they stream in again.
+chat with their path names, and the nearest one's path to the clipboard as `list` does. `gate` drives matching gates on your own client only, until they stream in again.
 `gateset` holds a gate for everyone through `Gates.set` and `release` lets go of both axes; a hold lasts until
 it is released or the server restarts, past a stop of this resource. `gatesheld` lists every gate the server
 holds, other resources' included.

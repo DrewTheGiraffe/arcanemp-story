@@ -236,4 +236,229 @@ assert.strictEqual(before116.status().moddedEnemies, 0);
 before116.spawn({ resource: "crypt", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 } });
 assert.deepStrictEqual(created, ["Wolf"]);
 
+// ArcaneMP 1.18: a spawn health, the AI's owner, and client combat claims relayed only when they can be true.
+const owned: Array<number | null> = [];
+const healths: number[] = [];
+let ownerAnswer: boolean | undefined = true;
+const arenaHandles: Array<{ alive: boolean }> = [];
+const arena = { create(enemyId: string, at: NativeNpcSpawnOptions | number) {
+    const npc = native.create(enemyId, 0, 0, 0, typeof at === "object" ? at.disposition : undefined);
+    arenaHandles.push(npc);
+    return Object.assign(npc, {
+        position: { x: 0, y: 0, z: 0 }, virtualWorld: 0,
+        setHealth(value: number) { healths.push(value); npc.health = value; },
+        setOwner(playerId: number | null) {
+            owned.push(playerId);
+            if (ownerAnswer !== false && refills === "at once") npc.health = npc.maxHealth;
+            return ownerAnswer;
+        },
+    });
+} };
+// A new owner's client that refills the NPC: at once, or with its first report.
+let refills: "never" | "at once" | "later" = "never";
+const timers: Array<() => void> = [];
+const overland = () => ({ areaId: "Overland" });
+const fighters = new Map([
+    [1, { id: 1, position: { x: 1000, y: 0, z: 0 }, virtualWorld: 0, location: overland }],
+    [2, { id: 2, position: { x: 20_000, y: 0, z: 0 }, virtualWorld: 0, location: overland }],
+    [3, { id: 3, position: { x: 0, y: 0, z: 0 }, virtualWorld: 7, location: overland }],
+]);
+let clock = 1_000;
+const claims: Array<{ name: string; payload: Record<string, unknown> & { npc: { id: number; resource: string } } }> = [];
+const combat = createNpcsService({
+    config: { maximumManagedNpcs: 8, maximumPerResource: 8 },
+    native: arena,
+    emit: (name, payload) => claims.push({ name, payload: payload as never }),
+    player: (id) => fighters.get(id) || null,
+    now: () => clock,
+    later: (callback) => { timers.push(callback); },
+});
+const troll = combat.spawn({ resource: "gauntlet", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, maxHealth: 900, health: 300 });
+combat.spawn({ resource: "gauntlet", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, maxHealth: 900 });
+combat.spawn({ resource: "gauntlet", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, health: 50 });
+assert.deepStrictEqual([troll.maxHealth, healths], [900, [300, 900, 50]], "health follows maxHealth; maxHealth alone still fills");
+assert.throws(() => combat.spawn({ resource: "gauntlet", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, health: 0 }), /NPC health/);
+assert.strictEqual(combat.setOwner(troll.id, "gauntlet", fighters.get(1)!), true);
+assert.strictEqual(combat.setOwner(troll.id, "gauntlet", 2), true);
+assert.strictEqual(combat.setOwner(troll.id, "gauntlet", null), true);
+assert.deepStrictEqual(owned, [1, 2, null]);
+ownerAnswer = undefined;
+assert.strictEqual(combat.setOwner(troll.id, "gauntlet", 1), true, "a host that answers nothing took it");
+owned.pop();
+ownerAnswer = false;
+assert.strictEqual(combat.setOwner(troll.id, "gauntlet", 2), false, "the host's refusal (out of range, another world) is surfaced");
+assert.strictEqual(combat.setOwner(troll.id, "intruder", 1), false, "another resource cannot take its AI");
+assert.strictEqual(owned.length, 4);
+// An owner hand-off keeps the health the NPC had.
+ownerAnswer = true;
+const keeper = combat.spawn({ resource: "gauntlet", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, maxHealth: 900, health: 400 });
+const keeperHandle = arenaHandles.at(-1) as unknown as { health: number; alive: boolean };
+healths.length = 0;
+timers.length = 0;
+assert.strictEqual(combat.setOwner(keeper.id, "gauntlet", 1), true);
+assert.deepStrictEqual([healths, timers.length], [[], 2], "nothing to set back when it kept its health");
+timers.splice(0).forEach((run) => run());
+assert.deepStrictEqual(healths, []);
+refills = "at once";
+assert.strictEqual(combat.setOwner(keeper.id, "gauntlet", 2), true);
+assert.deepStrictEqual([healths, keeperHandle.health], [[400], 400], "a refill the readback shows at once is set back");
+timers.length = 0;
+refills = "later";
+assert.strictEqual(combat.setOwner(keeper.id, "gauntlet", 1), true);
+keeperHandle.health = 380; // a hit before the new owner's first report
+keeperHandle.health = 900;
+timers.splice(0).forEach((run) => run());
+assert.deepStrictEqual(healths, [400, 400], "a refill the new owner reports later is set back too");
+keeperHandle.health = 250;
+assert.strictEqual(combat.setOwner(keeper.id, "gauntlet", 2), true);
+const superseded = timers.splice(0);
+assert.strictEqual(combat.setOwner(keeper.id, "gauntlet", 1), true, "a later hand-off replaces the earlier one's health");
+keeperHandle.health = 300;
+superseded.forEach((run) => run());
+assert.deepStrictEqual(healths, [400, 400], "the earlier hand-off's checks no longer act");
+timers.splice(0).forEach((run) => run());
+assert.deepStrictEqual(healths, [400, 400, 250]);
+keeperHandle.health = 900;
+keeperHandle.alive = false;
+assert.strictEqual(combat.setOwner(keeper.id, "gauntlet", 2), true);
+assert.deepStrictEqual(healths, [400, 400, 250], "a dead NPC is left alone");
+keeperHandle.alive = true;
+keeperHandle.health = 0;
+timers.length = 0;
+assert.strictEqual(combat.setOwner(keeper.id, "gauntlet", 1), true);
+assert.strictEqual(timers.length, 0, "health no owner has reported yet is nothing to keep");
+ownerAnswer = false;
+keeperHandle.health = 500;
+assert.strictEqual(combat.setOwner(keeper.id, "gauntlet", 2), false);
+assert.strictEqual(timers.length, 0, "a refused hand-off keeps nothing");
+refills = "never";
+combat.destroy(keeper.id, "gauntlet");
+owned.length = 4;
+assert.throws(() => combat.setOwner(troll.id, "gauntlet", -1), /owner id/);
+assert.strictEqual(older.setOwner(still.id, "patrols", 1), false, "a host before 1.18 keeps its own owner");
+
+assert.strictEqual(combat.verifyClaim(troll.id, 1)?.id, troll.id);
+assert.strictEqual(combat.verifyClaim(troll.id, 2), null, "too far from the player");
+assert.strictEqual(combat.verifyClaim(troll.id, 3), null, "another virtual world");
+assert.strictEqual(combat.verifyClaim(troll.id, 9), null, "no such player");
+assert.strictEqual(combat.verifyClaim(9999, 1), null, "an NPC this service does not manage");
+assert.strictEqual(combat.verifyClaim(null as never, 1), null);
+// Fails closed: a handle that reports no world is in the one setVirtualWorld last gave it, else world 0.
+const unplaced = createNpcsService({
+    config: { maximumManagedNpcs: 2, maximumPerResource: 2 },
+    native: { create: (enemyId: string) => Object.assign(native.create(enemyId, 0, 0, 0), { position: { x: 0, y: 0, z: 0 }, setVirtualWorld() {} }) },
+    player: (id) => fighters.get(id) || null,
+});
+const ghost = unplaced.spawn({ resource: "gauntlet", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 } });
+assert.strictEqual(unplaced.verifyClaim(ghost.id, 3), null, "no world readback is world 0, not any world");
+assert.strictEqual(unplaced.verifyClaim(ghost.id, 1)?.id, ghost.id);
+assert.strictEqual(unplaced.setVirtualWorld(ghost.id, "gauntlet", 7), true);
+assert.strictEqual(unplaced.verifyClaim(ghost.id, 1), null, "placed in world 7 by this service");
+assert.strictEqual(unplaced.verifyClaim(ghost.id, 3)?.id, ghost.id);
+const fallen = combat.spawn({ resource: "gauntlet", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 } });
+arenaHandles.at(-1)!.alive = false;
+assert.strictEqual(combat.verifyClaim(fallen.id, 1), null, "a dead NPC names no claim");
+assert.strictEqual(combat.playerDied(1, fallen.id), false);
+combat.destroy(fallen.id, "gauntlet");
+assert.strictEqual(combat.playerDied(1, troll.id), true);
+assert.strictEqual(combat.playerDied(1, null), false, "a death with no NPC to name");
+assert.strictEqual(combat.playerDamaged(1, 42.5, troll.id), true);
+assert.strictEqual(combat.playerDamaged(1, -4, troll.id), false);
+assert.strictEqual(combat.playerDamaged(1, Number.NaN, troll.id), false);
+assert.strictEqual(combat.spellHit(1, troll.id, "Confringo", 120), true);
+assert.strictEqual(combat.spellHit(1, troll.id, "x".repeat(257), 120), false);
+assert.strictEqual(combat.spellHit(2, troll.id, "Confringo", 120), false);
+assert.deepStrictEqual(claims.map((claim) => [claim.name, claim.payload.npc.resource, claim.payload.playerId ?? claim.payload.casterId]), [
+    ["hmp:npcs:playerKilled", "gauntlet", 1],
+    ["hmp:npcs:playerDamaged", "gauntlet", 1],
+    ["hmp:npcs:spellHit", "gauntlet", 1],
+]);
+assert.deepStrictEqual([claims[1].payload.amount, claims[2].payload.spell, claims[2].payload.damage], [42.5, "Confringo", 120]);
+claims.length = 0;
+let relayed = 0;
+for (let index = 0; index < 30; index++) if (combat.spellHit(1, troll.id, "Confringo", 1)) relayed++;
+assert.strictEqual(relayed, 19, "20 a second per caster, the one above included");
+clock += 1000;
+assert.strictEqual(combat.spellHit(1, troll.id, "Confringo", 1), true, "a new second");
+// Maps: a dungeon's coordinates overlap Overland's, so a known map on either side must match the other's.
+let loaded: string | null = null;
+const travellers = new Map<number, { id: number; position: { x: number; y: number; z: number }; virtualWorld: number; location(): { areaId: string } | null }>([
+    [11, { id: 11, position: { x: 0, y: 0, z: 0 }, virtualWorld: 0, location: () => ({ areaId: "Overland" }) }],
+    [12, { id: 12, position: { x: 0, y: 0, z: 0 }, virtualWorld: 0, location: () => ({ areaId: "Azkaban_Dungeon" }) }],
+    [13, { id: 13, position: { x: 0, y: 0, z: 0 }, virtualWorld: 0, location: () => null }],
+    [14, { id: 14, position: { x: 0, y: 0, z: 0 }, virtualWorld: 0, location: () => ({ areaId: "" }) }],
+    [15, { id: 15, position: { x: 0, y: 0, z: 0 }, virtualWorld: 0, location: () => (loaded === null ? null : { areaId: loaded }) }],
+]);
+const mapped = createNpcsService({
+    config: { maximumManagedNpcs: 8, maximumPerResource: 8 },
+    native: { create: (enemyId: string) => Object.assign(native.create(enemyId, 0, 0, 0), { position: { x: 0, y: 0, z: 0 }, virtualWorld: 0, setVirtualWorld() {} }) },
+    player: (id) => travellers.get(id) || null,
+    now: () => clock,
+});
+const sentry = mapped.spawn({ resource: "arena", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, ownerId: 11 });
+assert.strictEqual(mapped.verifyClaim(sentry.id, 11)?.id, sentry.id, "spawned in its owner's map");
+assert.strictEqual(mapped.verifyClaim(sentry.id, 14)?.id, sentry.id, "\"\" is the shared map");
+assert.strictEqual(mapped.verifyClaim(sentry.id, 12), null, "a dungeon at the same coordinates");
+assert.strictEqual(mapped.verifyClaim(sentry.id, 13), null, "a player whose map is unknown, against a known one");
+assert.strictEqual(mapped.setVirtualWorld(sentry.id, "arena", 0, "Azkaban_Dungeon"), true);
+assert.strictEqual(mapped.verifyClaim(sentry.id, 12)?.id, sentry.id, "setVirtualWorld moved it into the dungeon");
+assert.strictEqual(mapped.verifyClaim(sentry.id, 11), null);
+assert.strictEqual(mapped.setVirtualWorld(sentry.id, "arena", 0), true);
+assert.strictEqual(mapped.verifyClaim(sentry.id, 12)?.id, sentry.id, "left out, the map stays");
+const stray = mapped.spawn({ resource: "arena", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 } });
+assert.strictEqual(mapped.verifyClaim(stray.id, 11)?.id, stray.id, "an NPC spawned without an owner is in Overland");
+assert.strictEqual(mapped.verifyClaim(stray.id, 12), null, "not in a dungeon at the same coordinates");
+assert.strictEqual(mapped.verifyClaim(stray.id, 13), null, "a player whose map is unknown, against Overland");
+// An owner loading a world at spawn: the NPC's map stays unknown until the owner's is known, then it is kept.
+const loader = travellers.get(15)!;
+const late = mapped.spawn({ resource: "arena", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, ownerId: 15 });
+assert.strictEqual(mapped.verifyClaim(late.id, 13)?.id, late.id, "both unknown: world and distance decide");
+assert.strictEqual(mapped.verifyClaim(late.id, 12), null, "an unknown map, against a known one");
+mapped.located(15);
+assert.strictEqual(mapped.verifyClaim(late.id, 12), null, "a location change that still names no map");
+loaded = "Azkaban_Dungeon";
+mapped.located(15);
+loaded = "Overland";
+assert.strictEqual(mapped.verifyClaim(late.id, 12)?.id, late.id, "the owner's map once their load settled");
+assert.strictEqual(mapped.verifyClaim(late.id, 11), null, "kept once known, wherever the owner goes next");
+// Without a location change, the first claim within the window reads the owner's map.
+loaded = null;
+const early = mapped.spawn({ resource: "arena", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, ownerId: 15 });
+loaded = "Azkaban_Dungeon";
+assert.strictEqual(mapped.verifyClaim(early.id, 12)?.id, early.id);
+// A disconnected owner's id may be someone else's next: their map names nothing.
+loaded = null;
+const orphan = mapped.spawn({ resource: "arena", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, ownerId: 15 });
+mapped.playerLeft(15);
+loaded = "Overland";
+mapped.located(15);
+assert.strictEqual(mapped.verifyClaim(orphan.id, 11), null, "still unknown after the owner left");
+assert.strictEqual(mapped.verifyClaim(orphan.id, 13)?.id, orphan.id);
+// An owner who moved to another virtual world, or whose map came too late, names nothing either.
+loaded = null;
+const moved = mapped.spawn({ resource: "arena", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, ownerId: 15 });
+loader.virtualWorld = 5;
+loaded = "Overland";
+mapped.located(15);
+loader.virtualWorld = 0;
+mapped.located(15);
+assert.strictEqual(mapped.verifyClaim(moved.id, 11), null, "left the spawn's world before their map was known");
+loaded = null;
+const stale = mapped.spawn({ resource: "arena", enemyId: "Wolf", position: { x: 0, y: 0, z: 0 }, ownerId: 15 });
+clock += 60_001;
+loaded = "Overland";
+mapped.located(15);
+assert.strictEqual(mapped.verifyClaim(stale.id, 11), null, "a map known only after the window names nothing");
+// Any argument the host leaves null or undefined drops the claim without throwing.
+for (const args of [[null, troll.id, "Confringo", 1], [1, undefined, "Confringo", 1], [1, troll.id, null, 1], [1, troll.id, "Confringo", undefined]] as const) {
+    assert.strictEqual(combat.spellHit(...(args as unknown as [number, number, unknown, unknown])), false);
+}
+assert.strictEqual(combat.playerDamaged(Number.NaN, 5, troll.id), false);
+assert.strictEqual(combat.playerDamaged(1, null, troll.id), false);
+assert.strictEqual(combat.playerDamaged(1, 5, undefined as never), false);
+assert.strictEqual(combat.playerDied(Number.NaN, troll.id), false);
+assert.strictEqual(combat.playerDied(1, undefined), false);
+assert.strictEqual(combat.died(troll.id), true);
+assert.strictEqual(combat.playerDamaged(1, 5, troll.id), false, "a dead NPC leaves the registry");
+
 console.log("hmp-npcs tests passed");

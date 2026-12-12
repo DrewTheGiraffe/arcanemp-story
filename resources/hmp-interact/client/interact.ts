@@ -8,11 +8,14 @@ interface ClientEvents {
 interface ClientInput {
     shortcuts: {
         register(definition: {
-            resource: string; id: string; key: string; state?: "down" | "up" | "both"; priority?: number;
+            resource: string; id: string; key: string; label?: string; category?: string; state?: "down" | "up" | "both"; priority?: number;
             when?: () => boolean; handler(key: string, state: "down" | "up"): unknown;
         }): () => boolean;
-        /** The shortcut as registered now, its physical key included after a rebind. */
-        get?(id: string, resource?: string): { key: string } | null;
+        /**
+         * The shortcut as registered now, its physical key included after a rebind; `bound` is false while the player
+         * has its Controls row on no key Key.bind can name.
+         */
+        get?(id: string, resource?: string): { key: string; bound?: boolean } | null;
     };
 }
 
@@ -36,6 +39,8 @@ interface Seat {
     id: string;
     clip?: string;
     exit?: { x: number; y: number; z: number };
+    /** The server carries the player on the interaction's world object; the host holds the pose, not this client. */
+    ridden?: boolean;
 }
 
 interface ClientGame {
@@ -133,6 +138,8 @@ function createInteractClient(options: {
     game: ClientGame;
     /** The host's Shapes; absent on a host without it, where outlines only warn. */
     shapes?: ClientShapes;
+    /** The keyboard layout's glyph for a key (Key.getLabel, used with the Controls page); the key in capitals without it. */
+    keyLabel?(key: string): string;
     timers?: TimerApi;
     now?: () => number;
 }): HmpInteractClient & {
@@ -168,15 +175,32 @@ function createInteractClient(options: {
     /** Shape key -> what it was drawn as, so a resent snapshot redraws only what changed. */
     const drawn = new Map<string, string>();
 
-    /** The key the interact shortcut sits on now; "f" unless the server owner rebound it. */
-    function interactKey(): string {
-        try { return String(options.input.shortcuts.get?.("interact", "hmp-interact")?.key || "f"); }
-        catch (_) { return "f"; }
+    /**
+     * The key the interact shortcut sits on now: "f" unless the server owner or, on the Controls page, the player
+     * rebound it; null while the player has its row on no key Key.bind can name.
+     */
+    function interactKey(): string | null {
+        try {
+            const shortcut = options.input.shortcuts.get?.("interact", "hmp-interact");
+            return shortcut?.bound === false ? null : String(shortcut?.key || "f");
+        } catch (_) { return "f"; }
+    }
+
+    /**
+     * The prompt's glyph for that key; "F" until it is rebound. Without a key to name, the prompt still shows, since a
+     * key only the Controls page knows may still fire the row, but with "?" rather than a key that does nothing.
+     */
+    function keyGlyph(): string {
+        const key = interactKey();
+        if (!key) return "?";
+        try { return String(options.keyLabel?.(key) || key.toUpperCase()); }
+        catch (_) { return key.toUpperCase(); }
     }
 
     /**
      * Takes the interact key from the game only while this resource offers an action on it, so one press never
-     * also sits on a chair or opens a door; with no prompt here the game's own F works as before.
+     * also sits on a chair or opens a door; with no prompt here the game's own F works as before. A row on no key
+     * Key.bind can name takes nothing, so the game keeps its F.
      */
     function swallow(wanted: boolean): void {
         const setKeySwallowed = options.game.setKeySwallowed;
@@ -223,27 +247,29 @@ function createInteractClient(options: {
     /** Shows the prompt for a zone unless it already shows; false when a followed entity has no body here. */
     function show(current: HmpInteractionClientZone | HmpInteractionClientEntityZone, label: string): boolean {
         if ("entity" in current) {
-            const signature = `${current.id}\0${label}\0${current.entity.kind}\0${current.entity.id}\0${current.promptOffsetZ}\0${current.font || ""}`;
+            const glyph = keyGlyph();
+            const signature = `${current.id}\0${glyph}\0${label}\0${current.entity.kind}\0${current.entity.id}\0${current.promptOffsetZ}\0${current.font || ""}`;
             if (signature === promptSignature) return true;
             let shown = false;
             // A host without the font parameter ignores the extra argument and keeps its own font.
             const { kind, id } = current.entity;
             try {
                 shown = (current.font
-                    ? options.hud.showPromptOn?.(kind, id, "F", label, current.promptOffsetZ, current.font)
-                    : options.hud.showPromptOn?.(kind, id, "F", label, current.promptOffsetZ)) === true;
+                    ? options.hud.showPromptOn?.(kind, id, glyph, label, current.promptOffsetZ, current.font)
+                    : options.hud.showPromptOn?.(kind, id, glyph, label, current.promptOffsetZ)) === true;
             }
             catch (_) { /* the body left between the server's report and this frame */ }
             if (!shown) return false;
             promptSignature = signature;
             return true;
         }
-        const signature = `${current.id}\0${label}\0${current.position.x}\0${current.position.y}\0${current.position.z}\0${current.promptOffsetZ}\0${current.font || ""}`;
+        const glyph = keyGlyph();
+        const signature = `${current.id}\0${glyph}\0${label}\0${current.position.x}\0${current.position.y}\0${current.position.z}\0${current.promptOffsetZ}\0${current.font || ""}`;
         if (signature !== promptSignature) {
             promptSignature = signature;
             const z = current.position.z + current.promptOffsetZ;
-            if (current.font) options.hud.showPrompt("F", label, current.position.x, current.position.y, z, current.font);
-            else options.hud.showPrompt("F", label, current.position.x, current.position.y, z);
+            if (current.font) options.hud.showPrompt(glyph, label, current.position.x, current.position.y, z, current.font);
+            else options.hud.showPrompt(glyph, label, current.position.x, current.position.y, z);
         }
         return true;
     }
@@ -251,7 +277,7 @@ function createInteractClient(options: {
     function scan(): HmpInteractionClientZone | HmpInteractionClientEntityZone | null {
         if (!enabled || stopped || options.game.areControlsLocked()) { hide(); return null; }
         // A seated player's F stands them up, whichever zone is nearest.
-        const seated = seat && zones.get(seat.id);
+        const seated = seat && (seat.ridden ? entityZones.get(seat.id) : zones.get(seat.id));
         if (seated) {
             active = seated;
             show(seated, standUpLabel);
@@ -272,6 +298,11 @@ function createInteractClient(options: {
     function sit(payload: unknown): boolean {
         const value = parse(payload);
         const id = String(value.id || "");
+        if (!stopped && id && value.ridden === true) {
+            seat = { id, ridden: true };
+            scan();
+            return true;
+        }
         const at = point(value.position);
         if (stopped || !id || !at) return false;
         const yaw = typeof value.yaw === "number" && Number.isFinite(value.yaw) ? { yaw: value.yaw } : {};
@@ -304,7 +335,8 @@ function createInteractClient(options: {
     /** Ends the seat this resource holds, whoever released the anchor. */
     function seatEnded(): void {
         const current = seat;
-        if (!current) return;
+        // A ride holds no anchor; the server reports its end.
+        if (!current || current.ridden) return;
         seat = null;
         if (current.clip) {
             try { options.localPlayer.playClip?.(""); }
@@ -317,11 +349,25 @@ function createInteractClient(options: {
     function standUp(): void {
         const current = seat;
         if (!current) return;
+        if (current.ridden) {
+            // Only a request: the server takes the rider off and answers with hmp-interact:unseat.
+            options.events.emitServer("hmp-interact:stand", JSON.stringify({ id: current.id }));
+            return;
+        }
         try {
             if (current.exit) options.localPlayer.releaseAnchor?.(current.exit);
             else options.localPlayer.releaseAnchor?.();
         } catch (_) { /* the host already released it */ }
         seatEnded();
+    }
+
+    /** The server freed the player's seat on a world object: they stood up, or the host ended the ride. */
+    function unseat(payload: unknown): boolean {
+        const id = String(parse(payload).id || "");
+        if (!seat || seat.id !== id) return false;
+        seat = null;
+        scan();
+        return true;
     }
 
     /** Rings each streamed zone's radius, and its prompt distance when nearer, while the server says outlines are on. */
@@ -384,7 +430,11 @@ function createInteractClient(options: {
         swallowWanted = value.swallowKey !== false;
         standUpLabel = typeof value.standUp === "string" && value.standUp ? value.standUp : "Stand up";
         // The seat's interaction went away, or the player left its world or area.
-        if (seat && !zones.has(seat.id)) standUp();
+        if (seat && !(seat.ridden ? entityZones.has(seat.id) : zones.has(seat.id))) {
+            standUp();
+            // A ride this client no longer lists has no prompt to stand up with.
+            seat = null;
+        }
         outlines = value.outlines === true;
         outline();
         scan();
@@ -440,7 +490,7 @@ function createInteractClient(options: {
     }
 
     const removeShortcut = options.input.shortcuts.register({
-        resource: "hmp-interact", id: "interact", key: "f", state: "down", priority: 0,
+        resource: "hmp-interact", id: "interact", key: "f", label: "Interact", category: "Interaction", state: "down", priority: 0,
         when: () => enabled && !stopped && !options.game.areControlsLocked() && Boolean(scan()),
         handler: () => onInteract(),
     });
@@ -449,6 +499,7 @@ function createInteractClient(options: {
     options.events.on("hmp-interact:seat", sit);
     // Death, a kneel, a teleport, a server hold or a map load end the anchor without this resource.
     options.events.on("anchorReleased", seatEnded);
+    options.events.on("hmp-interact:unseat", unseat);
     const timer = timers.setInterval(scan, 100);
     options.events.emitServer("hmp-interact:ready", "{}");
 

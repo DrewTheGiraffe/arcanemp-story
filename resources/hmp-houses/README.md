@@ -102,10 +102,26 @@ await Houses.commonRooms.clear(player);
 It is empty by default, so nobody enters another house's common room. A change to one of those groups
 reaches online players at once. An entrance decides as someone walks up to it, so a player already in the
 doorway sees a change the next time they step up. Other players still see that entrance closed. Unloading
-the character or stopping `hmp-houses` takes the access back.
+the character or stopping `hmp-houses` takes the access back; a restarted `hmp-houses` gives it again to
+everyone already playing.
 
 Common-room access needs HogwartsMP `1.11` or newer for `player.commonRooms`. On an older host grants are
 still kept, but nobody gets in, and `hmp-houses` logs a warning the first time someone would have.
+
+A common room's entrance can also be barred for one character, their own house's included, for example until
+they give the password. It does not open as they walk up, though it still opens for everyone else it admits.
+A bar beats a grant and `commonRoomGroups`, and an entrance held open with `World.setCommonRoomEntrance` (see
+`hmp-worldstate`) still opens for everyone. Bars are kept in the character's `hmp-core` metadata, applied when
+it loads and when `hmp-houses` starts again, and lifted when it unloads or `hmp-houses` stops:
+
+```ts
+await Houses.commonRooms.bar(player, "gryffindor");    // or a character id
+await Houses.commonRooms.unbar(player, "gryffindor");
+await Houses.commonRooms.barred(player);               // ["gryffindor"]
+```
+
+Barring needs ArcaneMP `1.18` or newer for `player.commonRoomsBarred`. On an older host bars are still kept,
+but every entrance opens as the game decides, and `hmp-houses` logs a warning the first time a bar would apply.
 
 ## Great Hall banners
 
@@ -149,7 +165,7 @@ stops; they keep the last ledger standings until something sets them again.
 
 - `membership.get/set/clear/members/history/sync`
 - `points.get/standings/adjust/award/deduct/transaction/history/pending/recover`
-- `commonRooms.list/grant/revoke/clear/sync`
+- `commonRooms.list/grant/revoke/clear/sync/barred/bar/unbar`
 - `status`
 
 ## Closed-testing commands

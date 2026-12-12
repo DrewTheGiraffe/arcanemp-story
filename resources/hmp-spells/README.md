@@ -160,6 +160,34 @@ spells as in their `DA_<spell>SpellRecord`, and it checks the `stats` keys, `nam
 as `"<resource>/<path>.png"`, listed in that resource's `files`. Spells another resource defines
 straight through the host join the catalog too, so the policy owns their locks as well.
 
+Newer hosts take more. `record` (ArcaneMP `1.16` or newer) runs a mod pak's own SpellToolRecord, a
+plugin-rooted `Package.Object` path, in place of the base's; a client without the pak casts the base.
+On ArcaneMP `1.18` or newer:
+
+- `category` (`control`, `force`, `damage`, `utility` or `darkArts`) sets the spell-bar colour and the
+  spell-menu tab, nothing the spell does.
+- `needsTarget: false` lets a spell built on Crucio, Imperius or Avada Kedavra cast with nothing locked on.
+- `stats.outOfCombatCooldownRate` (0-100) is how fast its cooldown drains out of a fight; `1` drains it
+  as in one.
+- `parts` may name `"none"` instead of a spell (an unseen bolt for `projectile`, a hit with no effect or
+  reaction for `onHit`, no wand-tip effects for `muzzle`), or an asset path (`"/Game/Dir/Asset"`, at most
+  160 characters): an effect drawn in place of that part, or for `cast` an Able ability, which must fire
+  the wand.
+
+```json
+{ "id": "Shadowbolt", "base": "Stupefy", "category": "darkArts", "parts": { "projectile": "none" }, "stats": { "outOfCombatCooldownRate": 1 } }
+```
+
+A host older than these fields throws on them, so `hmp-spells` then defines the spell again without
+`category`, `needsTarget`, `stats.outOfCombatCooldownRate` and any `"none"` or asset-path `parts`, and logs
+one warning naming what it dropped: the spell stands there as its base would have it. It retries only when the
+refusal names one of those fields or quotes one of those parts, and never on a host known to take them: one with
+`player.setSpellCooldown`, or one that stores definitions with `needsTarget` and `category` (null when unset), as
+ArcaneMP `1.18` does. A retry the host stores in that shape is taken back with `Spells.remove` and the first refusal
+stands, so a bad part on a current host is refused, not defined without the rest.
+A definition the retry can't save is refused too, and the others stand. Not every game spell is a player spell to the host: a `projectile` or `onHit` part
+naming `FiendFyre` is refused as "not a player spell". The host holds up to 128 defined spells, 32 before ArcaneMP `1.17`, whoever defined them.
+
 Gameplay resources can define their own, owner-scoped like rules and providers:
 
 ```ts
@@ -232,7 +260,11 @@ fails at once as `unsupported`, the player is told so, and nothing is granted.
 - `lessons.list/offer/cancel` run the configured lessons that grant a spell.
 - `loadouts.get/set/unmanage` manage the 0-3 bonus diamonds.
 - `loadouts.getAssignments/setAssignments/setSlot` inspect or change character-scoped slots.
-- `casting.lock/unlock/clear/list/isLocked/state/enabled` hold a player's casting off (see below).
+- `casting.lock/unlock/clear/list/isLocked/state/enabled` hold a player's casting off, and
+  `casting.block/unblock/blocks/isBlocked` only some spells (see below).
+- `cooldown(player, spell, seconds, { resource })` and `clearCooldowns(player, { resource })` set and end spell
+  cooldowns (see below).
+- `castRecord(player, spell)` casts one of the game's own spells on the player's client (see below).
 - `status()` reports catalog, rule, synchronization, and lifecycle state.
 
 The client resource exposes `loadout`, `setLoadoutSlot`, and explicit `cast` against Foundations state;
@@ -277,7 +309,8 @@ gets its standing lock back; the host drops the holds of a disconnected player a
   "enabled": true,
   "aim": true,
   "whileDowned": false,
-  "whileHeldBy": []
+  "whileHeldBy": [],
+  "putOutLumos": false
 }
 ```
 
@@ -287,8 +320,104 @@ an admin freeze; the host reports a hold ending but not one starting, so holds a
 an owner is listed. `aim` decides whether these built-in locks hold aim off too. `"enabled": false` turns the
 whole lock off: `lock` returns false and nothing is held.
 
+A lock keeps new casts from starting but leaves a lit Lumos lit. With `putOutLumos` (off by default) a lock that
+begins, any owner's, first puts it out with the game's own Nox (`Spells.castRecord("Nox")`, ArcaneMP `1.18` or
+newer); the client knows Lumos is lit from its own cast and stop reports. It holds casting once Lumos has gone out,
+or after 300 ms, so the hold can't cut Nox short; a cast reported meanwhile is still refused by the server. No Nox
+is cast for a player kneeling near death. An older client leaves Lumos lit.
+
+Nox may report as a cast of its own or as one of Lumos. For 1.5 s after the server sends Nox (a lock that begins
+with `putOutLumos`, or `castRecord(player, "Nox")`) to a client that can cast it, a reported Lumos or Nox cast is
+taken for that Nox: its client neither counts Lumos as lit nor relays it, and the server does not refuse it for a
+lock, block or cooldown. The server knows the cast by the spell reported (its path, record or id), never by the name the
+client gives it. On a host before ArcaneMP `1.18` no window opens, and a cast under a lock is refused as before.
+
 A cast reported while the caster is locked is refused (see below). The holds need ArcaneMP `1.16` or newer.
 An older client has neither and casts as before; the server still keeps the locks and refuses those casts.
+
+### Blocking some spells
+
+A block refuses only the spells it names, owner-keyed like a lock:
+
+```ts
+Spells.casting.block(player, { resource: "hmp-arena", id: "dark-round", spells: ["DA_LumosSpellRecord", "Firestorm"] });
+Spells.casting.unblock(player, "hmp-arena", "dark-round");
+```
+
+`spells` names 1-128 spells as the host's `localSpellCast` does: a record's path or its object name
+(`"DA_LumosSpellRecord"`), or a defined spell's id, case ignored. A resource's next block under the same key
+replaces it, `blocks(player)` lists them, `isBlocked(player, spell)` checks one, and they go with their resource
+like locks (`clear(resource)` drops both). `"enabled": false` refuses blocks too.
+
+On ArcaneMP `1.17` or newer the client holds one host block, `Spells.blockCasts`, with every spell its blocks
+name: the game refuses the cast as it starts, so it never goes off, with the failed cast when
+`fizzleRefusedCasts` is on. A toggle already on (a lit Lumos) stays on; only new casts are refused, and the host
+may not cover Protego. The client relays each cast the host refused for its block, and the server raises
+`hmp:spells:cast-refused` (`spell-blocked`) for one it blocks. The block is the client's to keep, so the server
+also refuses a reported cast of a blocked spell, as it does on an older host, where the spell goes off and only
+the report is refused.
+
+### The game's own spells
+
+`castRecord(player, spell)` tells the player's client to cast one of the game's spells through
+`Spells.castRecord`, whatever its spell diamond holds: a spell record's path, a short name (`"Lumos"`,
+`"Accio"`, `"Apparition"`) or `"Nox"`, which puts out a lit Lumos.
+
+```ts
+Spells.castRecord(player, "Nox"); // the room went dark
+```
+
+It is the server's word, not the player's, so the spell policy is not consulted. It returns false and sends
+nothing while a casting lock holds the player, a block names that spell, or a cooldown set through `cooldown` covers
+it (from the moment it is set; the host does not say whether `castRecord` waits out the game's own). `"Nox"` goes
+through all three, since putting a light out casts nothing at anyone. A block names a game spell by its record, so a
+short name counts as its `DA_<name>SpellRecord` (`"Lumos"` as `DA_LumosSpellRecord`); a block that names a spell by
+anything else, such as `"Bombarda"` for the record `DA_ExpulsoSpellRecord`, does not catch it here, though the
+client's host block still refuses what the record names. True means it was sent, not that the game cast it. The client
+refuses it too if a lock reached it first. Short names, game record paths and Nox need ArcaneMP `1.18` or newer; an
+older client casts only a plugin-rooted mod record (a `/Game` path is refused there), or nothing without
+`Spells.castRecord`. Spell providers still take only plugin-rooted record paths: the host does not say whether
+`castRecord` honours the policy's spell locks, so a slot naming a game spell by short name could cast one the
+policy keeps from the player.
+
+## Cooldowns
+
+The server can put one of a player's spells on cooldown, by its gameplay name as `Spells.loadout()` names it
+(`"Confringo"`, `"Expulso"`) or a defined spell's id, under an owner resource. Those are the names the host takes;
+the server keeps and refuses by a lock id (`"Spell_Confringo"`) or a catalog alias (`"Bombarda"`) too, but the host
+may not know one, so the client may not show it:
+
+```ts
+Spells.cooldown(player, "Apparition", 600, { resource: "hmp-jail" }); // 0-3600 seconds; 0 ends this owner's
+await Spells.clearCooldowns(player, { resource: "hmp-arena" });
+```
+
+On ArcaneMP `1.18` or newer the player's own client shows it on the spell bar and the game refuses the cast until
+it runs out (`player.setSpellCooldown`), and `cooldown` returns true. The game holds one cooldown per spell, so
+it is always given the longest any owner still holds under the same name (case ignored): another owner's shorter
+cooldown, or its 0, never cuts a penalty short. Owners that name one spell two ways (`"Expulso"` and
+`"Spell_Expulso"`) stand apart there, and each is sent under its own name. The client is the player's own and can
+ignore it, and the game forgets it when the player rejoins, so the server keeps its own copy and refuses a reported
+cast of that spell while any owner's runs, as it does one under a casting lock (`cooling-down`). Only that refusal
+matches by name, by id or by lock, so `"Spell_Wingardium"` and `"Wingardium"` are one spell there and nowhere else. A
+cast reported in the first half second is let through, as it may have left before the client heard.
+
+The copy is kept on the active character, as absolute expiries under the `hmp-spells:cooldowns` metadata key, so it
+outlasts a rejoin and a restart of `hmp-spells`. It is read when the character loads (and, after a restart, for
+everyone already here), and what is left is sent to the client as soon as it is read, again once its world is
+ready (`worldReady`, `loadingFinished`), and when the client restarts `hmp-spells`. The game keeps one cooldown
+table for whoever plays, so when a character is unloaded its cooldowns end on the client, down to what the player
+still holds; the server keeps them with the character for its next load. A player without a character keeps
+theirs only until they leave.
+
+`clearCooldowns` ends the owner's own entries and sends the client a cooldown for every native spell the player's
+saved loadouts slot, every defined spell their policy unlocks and every spell the owner held: 0, or what another
+`hmp-spells` owner still holds on that spell under that name, whose entry stands. A 0 ends whatever the game has
+running on that spell, so it also ends the cooldowns the player's own casts started, and any a resource set straight
+through `player.setSpellCooldown`. A spell that is on no loadout (cast through `castRecord`, say) keeps the game's
+own. It resolves to how many spells the host was told about. On an older host `cooldown` returns false and sets nothing on
+the client, the server still refuses casts by its own copy, and `clearCooldowns` changes nothing and resolves to 0,
+as a server entry goes only once the host has taken the clear; end one there with `cooldown(..., 0, ...)`.
 
 ## Advisory spell-cast event
 
@@ -323,9 +452,10 @@ caster than `maxDistance` cm or, for a defined spell with a `range` stat, that r
 kind of target this host can't list goes unchecked. With `castTargets` off, or on an older host, which reports
 no target, nothing is checked and every target stands.
 
-A refused cast, for a target or because the caster is under a casting lock, raises no `hmp:spells:cast`.
-`hmp:spells:cast-refused` reports it instead, with `player`, `spell`, `name`, `reason` (`casting-locked`,
-`target-missing`, `target-world`, `target-hidden` or `target-range`) and `receivedAt`, and with
+A refused cast, for a target or because the caster is under a casting lock, a block or a server cooldown, raises
+no `hmp:spells:cast`. `hmp:spells:cast-refused` reports it instead, with `player`, `spell`, `name`, `reason`
+(`casting-locked`, `spell-blocked`, `cooling-down`, `target-missing`, `target-world`, `target-hidden` or `target-range`) and
+`receivedAt`, and with
 `fizzleRefusedCasts` (on by default) the caster sees the game's own failed cast, `Spells.fizzle()`: the wand's
 fail sound, a spark at the tip and the failed-cast pose. The spell itself already went off on every screen;
 the refusal only keeps it from counting here. The fizzle needs ArcaneMP `1.16` or newer.

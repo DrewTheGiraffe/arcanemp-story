@@ -9,6 +9,7 @@ import type { HmpActivities } from "../../hmp-activities/types";
 import type { HmpCore } from "../../hmp-core/types";
 import type { HmpLibServer } from "../../hmp-lib/types";
 import type { HmpPvp } from "../../hmp-pvp/types";
+import type { HmpSpellsServer } from "../../hmp-spells/types";
 import type { HmpUiServer } from "../../hmp-ui/types";
 import type { HmpDuelClashEvent, HmpDuelMatchRecord, HmpDuelPlayer, HmpDuelRatedEvent, HmpDuelStanding } from "../types";
 import type { MatchDraft, RecordedDuel } from "./internal";
@@ -25,7 +26,7 @@ const activities = Imports.get<HmpActivities<HmpDuelPlayer>>("hmp-activities");
 const pvp = Imports.get<HmpPvp>("hmp-pvp");
 const ui = Imports.get<HmpUiServer<HmpDuelPlayer>>("hmp-ui");
 const logger = Hmp.logger.create("hmp-duels");
-const loaded = Hmp.config.load<{ command: string; enableCommands: boolean; countdownSeconds: number; invitationTtlSeconds: number; koHp: number; cosmeticGear: boolean; dodge: boolean; ranking?: unknown } & Record<string, unknown>>(process.env.HMP_DUELS_CONFIG || "data/hmp-duels.json", { defaults: { command: "duel", enableCommands: true, countdownSeconds: 3, invitationTtlSeconds: 30, koHp: 1, cosmeticGear: false, dodge: true } });
+const loaded = Hmp.config.load<{ command: string; enableCommands: boolean; countdownSeconds: number; invitationTtlSeconds: number; koHp: number; cosmeticGear: boolean; dodge: boolean; resetCooldowns: boolean; ranking?: unknown } & Record<string, unknown>>(process.env.HMP_DUELS_CONFIG || "data/hmp-duels.json", { defaults: { command: "duel", enableCommands: true, countdownSeconds: 3, invitationTtlSeconds: 30, koHp: 1, cosmeticGear: false, dodge: true, resetCooldowns: true } });
 const command = String(loaded.command || "duel").trim().toLowerCase();
 const countdownSeconds = Math.max(1, Math.min(10, Math.floor(Number(loaded.countdownSeconds) || 3)));
 const invitationTtlSeconds = Math.max(10, Math.min(300, Math.floor(Number(loaded.invitationTtlSeconds) || 30)));
@@ -37,6 +38,11 @@ const ranking = createRanking({ repository: rankingSettings.enabled ? createRepo
 const rankingQueries = Hmp.rateLimit.create<number>({ limit: 5, windowMs: 5000 });
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const signed = (value: number): string => value >= 0 ? `+${value}` : String(value);
+
+// hmp-spells is optional here, and may start after hmp-duels: it is looked up as a fight starts.
+function spellsOf(): HmpSpellsServer<HmpDuelPlayer> | null {
+    try { return Imports.get<HmpSpellsServer<HmpDuelPlayer>>("hmp-spells"); } catch { return null; }
+}
 
 function characterOf(id: number): { id: number; name: string; accountId?: number } | null {
     try {
@@ -92,6 +98,14 @@ const duels = createDuelService({
         try { player?.setGearStatMultiplier?.(rules.multiplier); player?.setGearTraits?.(rules.traits); }
         catch (_) { /* left mid-duel */ }
     },
+    // The game's cooldowns are the client's (player.setSpellCooldown, ArcaneMP 1.18); hmp-spells knows which spells
+    // a duelist can have cooling down. Without it, or on an older host, cooldowns run on as before.
+    resetCooldowns: loaded.resetCooldowns === false ? undefined : (id) => {
+        const player = PlayerManager.getById(id);
+        const spells = spellsOf();
+        if (!player || typeof player.setSpellCooldown !== "function" || typeof spells?.clearCooldowns !== "function") return;
+        spells.clearCooldowns(player, { resource: "hmp-duels" }).catch((error) => logger.warn(`Could not reset spell cooldowns for #${id}: ${messageOf(error)}`));
+    },
     // Each duelist's client holds its own dodge, through LocalPlayer.setDodgeEnabled.
     dodge: loaded.dodge !== false,
     emit: (player, event, payload) => player.emit(event, JSON.stringify(payload)),
@@ -146,7 +160,8 @@ const clashes = createClashService<HmpDuelPlayer>({
         try {
             ui.contest(player, !view ? null : {
                 title: "Wand clash", left: view.left, right: view.right, value: view.value, result: view.result, detail: view.detail,
-                ...(view.result ? {} : view.connected ? { key: view.key, hint: "Press to push" } : { hint: "The beams are reaching out" }),
+                ...(view.result ? {} : !view.connected ? { hint: "The beams are reaching out" }
+                    : view.key ? { key: view.key, hint: "Press to push" } : { hint: "No push key: bind one under Controls" }),
             });
         } catch (error) { logger.warn(`Could not show the clash strip: ${messageOf(error)}`); }
     },
@@ -274,6 +289,23 @@ if (loaded.enableCommands !== false && clashSettings.enabled) Events.on("chatCom
 
 // A press is all a client may say; the server rate-limits it and reads the winner off the link.
 Events.onClient("hmp-duels:clash:push", (player: HmpDuelPlayer) => { clashes.push(player); });
+// After a rebind on the game's Controls page the client names its key, or says it has none, for its own strip only.
+Events.onClient("hmp-duels:clash:key", (player: HmpDuelPlayer, raw: unknown) => {
+    let key: unknown = null;
+    try {
+        const value = JSON.parse(String(raw)) as Record<string, unknown>;
+        key = value?.bound === false ? "" : value?.key;
+    } catch (_) { /* not JSON */ }
+    clashes.reportKey(player, key);
+});
+// A client with the game's Controls page (ArcaneMP 1.18) offers the push key there, with pushKey as its default, only
+// while clashes are on.
+const configRequests = Hmp.rateLimit.create<number>({ limit: 3, windowMs: 10_000 });
+Events.onClient("hmp-duels:ready", (player: HmpDuelPlayer) => {
+    if (!configRequests.allow(Number(player.id))) return;
+    try { player.emit("hmp-duels:clash:config", JSON.stringify({ key: clashSettings.enabled && hostLink ? clashSettings.pushKey : "" })); }
+    catch (_) { /* left */ }
+});
 Events.on("wandLinkEnded", (link: unknown, _winner: unknown, reason: unknown) => { clashes.linkEnded(link, String(reason || "")); });
 Events.on("hmp:activities:invitation:expired", (payload: unknown) => { void duels.expired(payload); void clashes.expired(payload); });
 Events.on("pvpDefeat", (victim: HmpDuelPlayer, killer: HmpDuelPlayer) => { void duels.defeated(victim, killer); });

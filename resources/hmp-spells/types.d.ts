@@ -6,6 +6,8 @@ export interface HmpSpellPlayer {
     connected?: boolean;
     emit(eventName: string, payload?: unknown): void;
     sendChat?(message: string): void;
+    /** The host's spell cooldown on the player's own client; ArcaneMP 1.18 or newer. */
+    setSpellCooldown?(spell: string, seconds: number): void;
 }
 
 export interface HmpSpellDefinition {
@@ -97,9 +99,15 @@ export interface HmpDefinedSpellStats {
     playerDuration?: number;
     chargeTime?: number;
     impulse?: number;
+    /** How fast its cooldown drains out of a fight (the game's NonCombatCooldownMultiplier); 1 drains as in one. ArcaneMP 1.18 or newer. */
+    outOfCombatCooldownRate?: number;
 }
 
-/** Parts taken from other player spells, each named as in its DA_<spell>SpellRecord; a missing key keeps the base's. */
+/**
+ * Parts taken from other player spells, each named as in its DA_<spell>SpellRecord; a missing key keeps the base's.
+ * From ArcaneMP 1.18, `"none"` (projectile, onHit, muzzle) leaves that part out, and an asset path ("/Game/Dir/Asset",
+ * at most 160 characters) plays an effect in its place, or for `cast` an Able ability.
+ */
 export interface HmpDefinedSpellParts {
     projectile?: string;
     onHit?: string;
@@ -125,7 +133,15 @@ export interface HmpDefinedSpell {
     incantation?: string;
     stats?: HmpDefinedSpellStats;
     parts?: HmpDefinedSpellParts;
+    /** false lets a spell built on Crucio, Imperius or Avada Kedavra cast with nothing locked on. ArcaneMP 1.18 or newer. */
+    needsTarget?: boolean;
+    /** Its spell-bar colour and spell-menu tab instead of its base's; nothing it does. ArcaneMP 1.18 or newer. */
+    category?: HmpDefinedSpellCategory;
+    /** A mod pak's own SpellToolRecord to run in place of the base's, as a plugin-rooted Package.Object path. ArcaneMP 1.16 or newer. */
+    record?: string;
 }
+
+export type HmpDefinedSpellCategory = "control" | "force" | "damage" | "utility" | "darkArts";
 
 /** A defined spell as the host holds it; `resource` is null for one defined outside hmp-spells. */
 export interface HmpDefinedSpellInfo {
@@ -139,6 +155,12 @@ export interface HmpDefinedSpellInfo {
     incantation: string | null;
     stats: HmpDefinedSpellStats;
     parts: HmpDefinedSpellParts;
+    /** null for the base's rule, and on a host older than ArcaneMP 1.18. */
+    needsTarget: boolean | null;
+    /** null for the base's, and on a host older than ArcaneMP 1.18. */
+    category: HmpDefinedSpellCategory | null;
+    /** null for the base's record, and on a host older than ArcaneMP 1.16. */
+    record: string | null;
 }
 
 export interface HmpSpellResolution<P = HmpSpellPlayer> {
@@ -219,7 +241,7 @@ export interface HmpSpellCastReport<P = HmpSpellPlayer> {
 }
 
 /** Why the server refused a reported cast. */
-export type HmpSpellCastRefusal = "casting-locked" | "target-missing" | "target-world" | "target-hidden" | "target-range";
+export type HmpSpellCastRefusal = "casting-locked" | "spell-blocked" | "cooling-down" | "target-missing" | "target-world" | "target-hidden" | "target-range";
 
 /** The `hmp:spells:cast-refused` payload: a reported cast the server would not count, so no `hmp:spells:cast` follows. */
 export interface HmpSpellCastRefusedReport<P = HmpSpellPlayer> {
@@ -248,6 +270,27 @@ export interface HmpSpellCastingLockInfo {
     since: string;
 }
 
+export interface HmpSpellCastBlockOptions {
+    /** The owning resource; its blocks go when it stops. */
+    resource: string;
+    /** Several blocks of one resource stay apart by id. Default `"default"`. */
+    id?: string;
+    /**
+     * 1-128 spells as the host's `localSpellCast` names them: a record's path or object name
+     * (`"DA_LumosSpellRecord"`), or a defined spell's id. Case is ignored.
+     */
+    spells: ReadonlyArray<string>;
+    reason?: string;
+}
+
+export interface HmpSpellCastBlockInfo {
+    resource: string;
+    id: string;
+    spells: string[];
+    reason: string;
+    since: string;
+}
+
 /** What a client holds: casting off while any lock stands, aim off while any of them takes aim too. */
 export interface HmpSpellCastingState {
     casting: boolean;
@@ -261,11 +304,18 @@ export interface HmpSpellCastingApi<P = HmpSpellPlayer> {
     lock(player: P, options: HmpSpellCastingLockOptions): boolean;
     /** Drops only this owner's lock; true when it held one. */
     unlock(player: P, resource: string, id?: string): boolean;
-    /** Drops every lock the resource holds, on every player. */
+    /** Drops every lock and block the resource holds, on every player. */
     clear(resource: string): number;
     list(player: P): HmpSpellCastingLockInfo[];
     isLocked(player: P): boolean;
     state(player: P): HmpSpellCastingState;
+    /** Adds or replaces this owner's block of some spells; true when it changed anything. Refused like `lock`. */
+    block(player: P, options: HmpSpellCastBlockOptions): boolean;
+    /** Drops only this owner's block; true when it held one. */
+    unblock(player: P, resource: string, id?: string): boolean;
+    blocks(player: P): HmpSpellCastBlockInfo[];
+    /** Whether any block refuses this spell, named as `block` takes it or as a reported cast's `spell`. */
+    isBlocked(player: P, spell: string): boolean;
 }
 
 /** The `hmp:spells:incantation` payload: a spoken incantation the server mapped to a spell the caster's policy unlocks. Still the client's word. */
@@ -282,6 +332,11 @@ export interface HmpSpellIncantationReport<P = HmpSpellPlayer> {
 
 /** The `hmp:spells:stopped` payload: a toggle spell the caster had on went off. The caster's client's word too. */
 export type HmpSpellStopReport<P = HmpSpellPlayer> = Omit<HmpSpellCastReport<P>, "cast">;
+
+export interface HmpSpellCooldownOptions {
+    /** The owning resource: its cooldowns stand apart from other resources' on the same spell. */
+    resource: string;
+}
 
 /** A slotted spell cooling down (client `cooldowns()`), in seconds at the rate the game drains it now. */
 export interface HmpSpellCooldown {
@@ -386,5 +441,28 @@ export interface HmpSpellsServer<P = HmpSpellPlayer> {
     lessons: HmpSpellLessonsApi<P>;
     loadouts: HmpSpellLoadoutsApi<P>;
     casting: HmpSpellCastingApi<P>;
+    /**
+     * Puts a spell (its gameplay name, as `Spells.loadout()` names it, or a defined spell's id: the names the host takes)
+     * on cooldown for 0-3600 seconds under the owner resource; 0 ends that owner's. The host is given the longest any
+     * owner holds under the same name. The server refuses that spell's reported casts while any owner's runs, matched by
+     * name, id or lock (`Spell_*`), keeps it on the character and sends it to the client again. True when the host also
+     * took it (ArcaneMP 1.18 or newer).
+     */
+    cooldown(player: P, spell: string, seconds: number, options: HmpSpellCooldownOptions): boolean;
+    /**
+     * Ends the owner resource's entries, and sends the player's own client 0 for every native spell their saved loadouts
+     * slot, every defined spell their policy unlocks and every spell the owner held, which ends the game's own cast
+     * cooldowns on them too. Another hmp-spells owner's entry stands, and the client gets what is left of it on that
+     * spell instead of 0. How many spells the host was told about: 0 before ArcaneMP 1.18, where nothing changes.
+     */
+    clearCooldowns(player: P, options: HmpSpellCooldownOptions): Promise<number>;
+    /**
+     * Tells the player's client to cast one of the game's spells through `Spells.castRecord`: a record path, a short name
+     * ("Lumos", "Accio") or "Nox" to put out a lit Lumos (short names and Nox: ArcaneMP 1.18 or newer). The server's word,
+     * so the spell policy is not consulted. False, and nothing sent, while a casting lock holds the player, a block names
+     * the spell (a short name counts as its DA_<name>SpellRecord) or a server cooldown covers it, except for "Nox". True
+     * means sent: an older client casts only a plugin-rooted mod record.
+     */
+    castRecord(player: P, spell: string): boolean;
     status(): HmpSpellsStatus;
 }

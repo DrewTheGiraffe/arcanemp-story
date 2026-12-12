@@ -171,6 +171,14 @@ them when they come again unchanged. Without hmp-core the volume lasts until the
 `"voiceVolume": { "enabled": false }` turns the feature off: no keys are sent, so no client binds them, and
 no volume is read or saved.
 
+On ArcaneMP `1.18` or newer the keys are **Turn voices up** and **Turn voices down** rows of the game's
+Controls page (group **Voice chat**), through `hmp-lib`'s shortcuts: `upKey` and `downKey` become their
+defaults, and a player who rebinds them there keeps their own keys, also across a server's new defaults.
+The game keeps those keys on the player's machine, not with their account. A configured key the Controls
+page cannot offer (`escape`, `f9`, `f12`, `f13` to `f24`, `wheelup`, `wheeldown`) stays a plain `Key.bind`
+through `hmp-lib`, with one warning. An older host binds `upKey` and `downKey` with `Key.bind` directly, as
+before.
+
 ## Configuration and closed-test command
 
 Copy `examples/config/data/hmp-audio.json` to the server's `data` directory. Supported fields are:
@@ -185,7 +193,8 @@ Copy `examples/config/data/hmp-audio.json` to the server's `data` directory. Sup
   the key names `Key.bind` takes that turn voice chat up and down
   (`"pageup"` and `"pagedown"` by default), `step`, the percent per press from 1 to 100 (10 by default), and
   `label`, the panel's label (`"Voices"` by default, up to 24 characters). Pick keys the game leaves free:
-  a binding does not take the key from the game.
+  a binding does not take the key from the game. On ArcaneMP `1.18` the two keys are only defaults that
+  players may rebind on the game's Controls page.
 
 `/audio list`, `/audio play <event> [range]`, `/audio local <event>`, `/audio stop <handle>`, and
 `/audio status` only inspect or play sounds for the caller: `play` reaches no further than `defaultRange`

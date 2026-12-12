@@ -45,6 +45,7 @@ Events.on("hmp:character:unloaded", (payload: unknown) => {
     try {
         player.house = "Unaffiliated";
         if (Array.isArray(player.commonRooms)) player.commonRooms = [];
+        if (Array.isArray(player.commonRoomsBarred)) player.commonRoomsBarred = [];
     }
     catch (error) { logger.debug(`Skipped native house reset for #${player.id}: ${messageOf(error)}`); }
     houses.disconnect(player);
@@ -120,5 +121,6 @@ Events.on("resourceStart", async (name?: string) => {
     if (name && name !== "hmp-houses") return;
     try { await houses.start(); }
     catch (error) { logger.error(`Could not start; the next call tries again: ${messageOf(error)}`); return; }
+    await houses.resume();
     logger.info("Character houses, native synchronization and House Cup ledger ready");
 });

@@ -1,10 +1,11 @@
 import catalogModule = require("../shared/catalog");
 import loadoutsModule = require("../shared/loadouts");
 import castingModule = require("./casting");
+import cooldownsModule = require("./cooldowns");
 import configModule = require("./config");
 import policyModule = require("./policy");
 import providersModule = require("../shared/providers");
-import type { HmpDefinedSpell, HmpDefinedSpellInfo, HmpSpellEntitlements, HmpSpellLesson, HmpSpellLoadoutAssignments, HmpSpellPlayer, HmpSpellProviderDefinition, HmpSpellProviderInfo, HmpSpellRule } from "../types";
+import type { HmpDefinedSpell, HmpDefinedSpellInfo, HmpSpellCooldownOptions, HmpSpellEntitlements, HmpSpellLesson, HmpSpellLoadoutAssignments, HmpSpellPlayer, HmpSpellProviderDefinition, HmpSpellProviderInfo, HmpSpellRule } from "../types";
 import type { SpellDependencies, SpellService } from "./internal";
 
 const { createCatalog, resolveSpell } = catalogModule;
@@ -12,9 +13,13 @@ const { cloneLoadoutAssignments, normalizeLoadoutAssignments, normalizeSlotSpell
 const { normalizeProvider, resolveProvidedSpell } = providersModule;
 const { normalizeDefinition, normalizeRule } = configModule;
 const { createCastingLocks } = castingModule;
+const { createCooldowns } = cooldownsModule;
 const { evaluateRules, ALL_LOCKS } = policyModule;
 const METADATA_KEY = "hmp-spells:entitlements";
 const ASSIGNMENTS_METADATA_KEY = "hmp-spells:loadout-assignments";
+const COOLDOWNS_METADATA_KEY = "hmp-spells:cooldowns";
+// How long after the server sends Nox a reported Lumos or Nox cast is taken for it.
+const NOX_WINDOW_MS = 1500;
 
 function sanitizeEntitlements(raw: unknown): HmpSpellEntitlements {
     const value = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
@@ -25,6 +30,40 @@ function sanitizeEntitlements(raw: unknown): HmpSpellEntitlements {
     const bonusLoadouts = Number.isSafeInteger(Number(rawLoadouts)) && Number(rawLoadouts) >= 0 && Number(rawLoadouts) <= 3
         ? Number(rawLoadouts) : null;
     return { spells, bonusLoadouts };
+}
+
+// What a host before ArcaneMP 1.18 doesn't know: its define throws on them, and the spell stands there without them.
+function withoutNewerFields(definition: Omit<HmpDefinedSpell, "resource">): { definition: Omit<HmpDefinedSpell, "resource">; dropped: string[]; values: string[] } {
+    const dropped: string[] = [];
+    const values: string[] = [];
+    const older = { ...definition };
+    for (const key of ["category", "needsTarget"] as const) if (older[key] !== undefined) { delete older[key]; dropped.push(key); }
+    if (older.stats?.outOfCombatCooldownRate !== undefined) {
+        const { outOfCombatCooldownRate: _, ...stats } = older.stats;
+        older.stats = stats;
+        dropped.push("stats.outOfCombatCooldownRate");
+    }
+    if (older.parts) {
+        const parts = { ...older.parts };
+        for (const [key, value] of Object.entries(parts) as Array<[keyof typeof parts, string]>) {
+            if (value.toLowerCase() === "none" || value.startsWith("/")) { delete parts[key]; dropped.push(`parts.${key}`); values.push(value); }
+        }
+        older.parts = parts;
+    }
+    return { definition: older, dropped, values };
+}
+
+// Whether the host's refusal is about one of those fields: it names the field, or quotes the part's value.
+function refusesNewerField(error: unknown, older: { dropped: string[]; values: string[] }): boolean {
+    const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+    return older.dropped.some((field) => message.includes(field.slice(field.lastIndexOf(".") + 1).toLowerCase()))
+        || older.values.some((value) => message.includes(`'${value.toLowerCase()}'`));
+}
+
+// A definition as ArcaneMP 1.18 stores it: needsTarget and category are always there, null when unset. An older host's
+// has neither.
+function storedWithNewerFields(info: unknown): boolean {
+    return !!info && typeof info === "object" && ("needsTarget" in info || "category" in info);
 }
 
 function createSpellService<P extends HmpSpellPlayer>(dependencies: SpellDependencies<P>): SpellService<P> {
@@ -41,9 +80,34 @@ function createSpellService<P extends HmpSpellPlayer>(dependencies: SpellDepende
     const retiredLocks = new Set<string>();
     let stopped = false;
     // The client applies the server's word through the host's own casting and aim holds.
+    const cooldowns = createCooldowns<P>({
+        now,
+        resolveLock: (spell) => catalog.resolve(spell),
+        character: (player) => activeCharacter(player)?.id ?? null,
+        store: {
+            read: (characterId) => core.metadata.getCharacter(characterId, COOLDOWNS_METADATA_KEY),
+            write: (characterId, value) => core.metadata.setCharacter(characterId, COOLDOWNS_METADATA_KEY, value),
+        },
+        warn: dependencies.warn,
+    });
+    // When the server last sent each player Nox, which may report as a cast of Nox or of Lumos. Only a client that can
+    // cast Nox (ArcaneMP 1.18, which also brought player.setSpellCooldown) opens one; an older one's casts stay refused.
+    const noxSent = new Map<number, number>();
+    function sendingNox(player: P): void {
+        if (typeof player.setSpellCooldown === "function") noxSent.set(Number(player.id), now());
+    }
+    function noxPending(player: P): boolean {
+        const at = noxSent.get(Number(player?.id));
+        return at !== undefined && now() - at < NOX_WINDOW_MS;
+    }
     const casting = createCastingLocks<P>({
         enabled: config.castingLock.enabled,
-        send: (player, state) => player.emit("hmp-spells:casting", JSON.stringify(state)),
+        send: (player, state) => {
+            const nox = config.castingLock.putOutLumos && state.casting && !dependencies.downed?.(player);
+            if (nox) sendingNox(player);
+            player.emit("hmp-spells:casting", JSON.stringify(nox ? { ...state, nox: true } : state));
+        },
+        sendBlocks: (player, spells) => player.emit("hmp-spells:blocks", JSON.stringify({ spells, fizzle: config.fizzleRefusedCasts })),
         now,
     });
 
@@ -290,7 +354,11 @@ function createSpellService<P extends HmpSpellPlayer>(dependencies: SpellDepende
 
     function definitionInfo(definition: HogwartsMpSpellDefinitionInfo): HmpDefinedSpellInfo {
         const { id, base, lock, name, description, icon, incantation, stats, parts } = definition;
-        return { id, resource: definitionOwners.get(id.toLowerCase())?.resource ?? null, base, lock, name, description, icon, incantation, stats: { ...stats }, parts: { ...parts } };
+        return {
+            id, resource: definitionOwners.get(id.toLowerCase())?.resource ?? null, base, lock, name, description, icon, incantation, stats: { ...stats }, parts: { ...parts },
+            // Absent on a host older than the field.
+            needsTarget: definition.needsTarget ?? null, category: definition.category ?? null, record: definition.record ?? null,
+        };
     }
 
     function dropDefinition(entry: { id: string; lock: string }): void {
@@ -315,7 +383,22 @@ function createSpellService<P extends HmpSpellPlayer>(dependencies: SpellDepende
         const owner = definitionOwners.get(definition.id.toLowerCase());
         // The host replaces a spell of the same id, which would take it from whoever defined it.
         if (owner || host.get(definition.id)) throw new Error(`Spell '${definition.id}' is already defined${owner ? ` by '${owner.resource}'` : ""}`);
-        const stored = host.define(definition);
+        let stored: HogwartsMpSpellDefinitionInfo;
+        try { stored = host.define(definition); }
+        catch (error) {
+            // A host that takes these fields refused something else, which the stripped retry would only hide.
+            const older = withoutNewerFields(definition);
+            if (!older.dropped.length || dependencies.newerDefinitionFields?.() || hostDefinitions().some(storedWithNewerFields)
+                || !refusesNewerField(error, older)) throw error;
+            stored = host.define(older.definition);
+            // The host stored it as one that takes them: the refusal was about the value, so the spell is refused.
+            if (storedWithNewerFields(stored)) {
+                try { host.remove(stored.id); }
+                catch (_) { /* gone already */ }
+                throw error;
+            }
+            dependencies.warn?.(`Defined spell '${definition.id}' without ${older.dropped.join(", ")}, which this host refused: ${error instanceof Error ? error.message : String(error)}`);
+        }
         definitionOwners.set(stored.id.toLowerCase(), { id: stored.id, resource, lock: stored.lock });
         retiredLocks.delete(stored.lock);
         void syncAll();
@@ -385,6 +468,45 @@ function createSpellService<P extends HmpSpellPlayer>(dependencies: SpellDepende
         return granted;
     }
 
+    // A block names a game spell by its record (DA_<name>SpellRecord or its path); a short name is that record here.
+    function castBlocked(player: P, spell: string): boolean {
+        return casting.isBlocked(player, spell) || (!spell.startsWith("/") && casting.isBlocked(player, `DA_${spell}SpellRecord`));
+    }
+
+    // The host doesn't say whether castRecord waits out the game's cooldown: the server's copy is checked here, at once
+    // and by the path's spell folder too.
+    function castCoolingDown(player: P, spell: string): boolean {
+        const name = spell.startsWith("/") ? (/\/Spells\/([^/]+)\//i.exec(spell)?.[1] ?? "") : spell;
+        return cooldowns.coolingDown(player, spell, name, false);
+    }
+
+    // The server's word, not the player's: the game's own spell by record path or short name, or "Nox" to put out
+    // Lumos. Nothing but Nox is sent to a locked player, nor a spell a block names or a server cooldown covers.
+    function castRecord(player: P, rawSpell: string): boolean {
+        if (stopped) throw new Error("hmp-spells is stopped");
+        const spell = String(rawSpell ?? "").trim();
+        if (!/^(?:[A-Za-z][A-Za-z0-9_]{1,63}|\/[A-Za-z0-9_/.-]{1,299})$/.test(spell)) throw new TypeError("spell must be a short name or a record path");
+        if (spell.toLowerCase() !== "nox" && (casting.isLocked(player) || castBlocked(player, spell) || castCoolingDown(player, spell))) return false;
+        if (spell.toLowerCase() === "nox") sendingNox(player);
+        player.emit("hmp-spells:cast-record", JSON.stringify({ spell }));
+        return true;
+    }
+
+    // The game's own cooldowns are the client's: the spells it can have running are the ones its loadouts slot and
+    // the defined spells its policy unlocks.
+    async function clearCooldowns(player: P, options: HmpSpellCooldownOptions): Promise<number> {
+        const { assignments, policy } = await resolve(player);
+        const spells: string[] = [];
+        for (const spellRef of assignments?.flat() ?? []) {
+            const spell = spellRef ? resolveProviderSpell(spellRef) : null;
+            if (spell?.kind === "native" && spell.nativeName) spells.push(spell.nativeName);
+        }
+        for (const definition of hostDefinitions()) if (policy.unlockSpells.includes(definition.lock)) spells.push(definition.id);
+        // The stored ones first, so the owner's own are ended there too.
+        await cooldowns.load(player);
+        return cooldowns.clear(player, options?.resource, spells);
+    }
+
     return Object.freeze({
         catalog,
         // The network handler acknowledges this save separately. Replaying all slots here would
@@ -422,11 +544,15 @@ function createSpellService<P extends HmpSpellPlayer>(dependencies: SpellDepende
             cancel: cancelLesson,
         }),
         acceptLessonResult,
-        forgetPlayer: (player: P) => { pendingLessons.delete(Number(player.id)); casting.forget(player); },
+        // A character's cooldowns outlive a rejoin; a player's without one do not.
+        forgetPlayer: (player: P) => { pendingLessons.delete(Number(player.id)); noxSent.delete(Number(player.id)); casting.forget(player); cooldowns.forget(player); },
+        noxPending,
         syncCasting: casting.sync,
+        cooldown: cooldowns.set, clearCooldowns, coolingDown: cooldowns.coolingDown, loadCooldowns: cooldowns.load, syncCooldowns: cooldowns.sync, releaseCooldowns: cooldowns.release, castRecord,
         casting: Object.freeze({
             enabled: casting.enabled, lock: casting.lock, unlock: casting.unlock, clear: casting.clear,
             list: casting.list, isLocked: casting.isLocked, state: casting.state,
+            block: casting.block, unblock: casting.unblock, blocks: casting.blocks, isBlocked: casting.isBlocked,
         }),
         loadouts: Object.freeze({
             get: async (player: P) => (await read(player)).bonusLoadouts,
@@ -440,7 +566,7 @@ function createSpellService<P extends HmpSpellPlayer>(dependencies: SpellDepende
         stop: () => {
             stopped = true; synced.clear(); runtimeRules.clear(); runtimeProviders.clear();
             for (const entry of [...definitionOwners.values()]) dropDefinition(entry);
-            retiredLocks.clear(); pendingLessons.clear(); casting.stop();
+            retiredLocks.clear(); pendingLessons.clear(); casting.stop(); cooldowns.stop();
         },
     });
 }

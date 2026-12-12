@@ -22,7 +22,22 @@ const definitions = typeof Spells !== "undefined" && Spells !== null
     && (["define", "remove", "get", "list"] as const).every((name) => typeof Spells[name] === "function")
     ? Spells
     : null;
-const spells = createSpellService<HmpSpellPlayer>({ core, config, definitions, players: () => PlayerManager.getAll(), emit: (name, ...args) => emitEvent(name, ...args) });
+// Who kneels near death, for putOutLumos: no Nox for a lock while kneeling. Kept before any lock reads it.
+const downed = new Set<number>();
+if (config.castingLock.putOutLumos) {
+    Events.on("playerDowned", (player: HmpSpellPlayer) => { downed.add(Number(player.id)); });
+    for (const name of ["playerDownedEnded", "playerDownedEnd"]) Events.on(name, (player: HmpSpellPlayer) => { downed.delete(Number(player.id)); });
+}
+// player.setSpellCooldown came with the 1.18 definition fields; the class has it before anyone connects, if exposed.
+function newerDefinitionFields(): boolean {
+    const playerClass = (globalThis as { Player?: { prototype?: { setSpellCooldown?: unknown } } }).Player;
+    if (typeof playerClass?.prototype?.setSpellCooldown === "function") return true;
+    return PlayerManager.getAll().some((player) => typeof player.setSpellCooldown === "function");
+}
+const spells = createSpellService<HmpSpellPlayer>({
+    core, config, definitions, players: () => PlayerManager.getAll(), emit: (name, ...args) => emitEvent(name, ...args),
+    warn: (message) => logger.warn(message), newerDefinitionFields, downed: (player) => downed.has(Number(player.id)),
+});
 
 // The host checks the base, stats, parts and texts; one it refuses leaves the others defined.
 if (definitions) for (const definition of config.definitions) {
@@ -40,6 +55,9 @@ Exports.register("grants", spells.grants);
 Exports.register("lessons", spells.lessons);
 Exports.register("loadouts", spells.loadouts);
 Exports.register("casting", spells.casting);
+Exports.register("cooldown", spells.cooldown);
+Exports.register("clearCooldowns", spells.clearCooldowns);
+Exports.register("castRecord", spells.castRecord);
 Exports.register("status", spells.status);
 
 function playerFromCharacterPayload(payload: unknown): HmpSpellPlayer | null {
@@ -52,27 +70,50 @@ function safeSync(player: HmpSpellPlayer): void {
     spells.policy.sync(player).catch((error) => logger.warn(`Could not sync spell policy for #${player.id}: ${messageOf(error)}`));
 }
 
+function syncCooldowns(player: HmpSpellPlayer): void {
+    spells.syncCooldowns(player).catch((error) => logger.warn(`Could not sync spell cooldowns for #${player.id}: ${messageOf(error)}`));
+}
+
+// A restarted hmp-spells reads the stored cooldowns of whoever is already here.
+for (const player of PlayerManager.getAll()) void spells.loadCooldowns(player);
+
 Events.onClient("hmp-spells:ready", (player: HmpSpellPlayer) => {
     spells.syncCasting(player);
+    syncCooldowns(player);
     safeSync(player);
 });
 Events.on("playerConnect", safeSync);
 Events.on("playerDisconnect", (player: HmpSpellPlayer) => {
     castWindows.delete(Number(player.id));
     speechWindows.delete(Number(player.id));
+    downed.delete(Number(player.id));
     spells.forgetPlayer(player);
 });
 Events.on("hmp:session:ready", (session: unknown) => {
     const player = session && typeof session === "object" && "player" in session ? session.player as HmpSpellPlayer : null;
     if (player) safeSync(player);
 });
-Events.on("hmp:character:loaded", (payload: unknown) => { const player = playerFromCharacterPayload(payload); if (player) safeSync(player); });
-Events.on("hmp:character:unloaded", (payload: unknown) => { const player = playerFromCharacterPayload(payload); if (player) safeSync(player); });
+// The cooldowns are read here and sent as soon as they are, as a character is often chosen after the world is ready;
+// they are sent again once it is, as the game may not have its spells before then.
+Events.on("hmp:character:loaded", (payload: unknown) => {
+    const player = playerFromCharacterPayload(payload);
+    if (!player) return;
+    syncCooldowns(player);
+    safeSync(player);
+});
+// The client keeps one cooldown table for whoever plays: the unloaded character's end there.
+Events.on("hmp:character:unloaded", (payload: unknown) => {
+    const player = playerFromCharacterPayload(payload);
+    if (!player) return;
+    const characterId = Number((payload as { character?: { id?: unknown } }).character?.id);
+    try { spells.releaseCooldowns(player, characterId); }
+    catch (error) { logger.warn(`Could not end spell cooldowns for #${player.id}: ${messageOf(error)}`); }
+    safeSync(player);
+});
 // Character selection can complete before the client has rebuilt its native spell manager.
 // Re-send after both gameplay readiness boundaries so persisted slots are restored after any
 // world-load reset instead of only during the early account/character handshake.
-Events.on("worldReady", safeSync);
-Events.on("loadingFinished", safeSync);
+for (const name of ["worldReady", "loadingFinished"]) Events.on(name, (player: HmpSpellPlayer) => { syncCooldowns(player); safeSync(player); });
 function groupChangePlayers(change: unknown): HmpSpellPlayer[] | undefined {
     const value = change as { scope?: unknown; ownerId?: unknown; group?: { scope?: unknown } } | null;
     const scope = value?.group?.scope ?? value?.scope;
@@ -175,15 +216,25 @@ const targetLookup: TargetLookup = {
 };
 
 // A refused cast reaches no hmp:spells:cast listener, and its caster sees the game's own failed cast.
-function refuseCast(player: HmpSpellPlayer, spell: string, name: string, reason: HmpSpellCastRefusal, now: number): void {
+function refuseCast(player: HmpSpellPlayer, spell: string, name: string, reason: HmpSpellCastRefusal, now: number, fizzle = config.fizzleRefusedCasts): void {
     const report: HmpSpellCastRefusedReport<HmpSpellPlayer> = { player, spell, name, reason, receivedAt: new Date(now).toISOString() };
     emitEvent("hmp:spells:cast-refused", report);
-    if (config.fizzleRefusedCasts) player.emit("hmp-spells:fizzle", JSON.stringify({ spell: name, reason }));
+    if (fizzle) player.emit("hmp-spells:fizzle", JSON.stringify({ spell: name, reason }));
     logger.debug(`Refused ${name || spell} from #${player.id}: ${reason}`);
 }
 
-function castRefusal(player: HmpSpellPlayer, spell: string, cast?: HogwartsMpSpellCastInfo): HmpSpellCastRefusal | null {
+// The spell a Nox reports under, by what the client reported it as: Nox itself, or Lumos going out. Never its name.
+function putsLumosOut(spell: string): boolean {
+    const value = spell.trim().toLowerCase();
+    return value === "nox" || /\/spells\/(?:lumos|nox)\//.test(value) || /(?:^|[/.])da_(?:lumos|nox)spellrecord(?:\.|$)/.test(value);
+}
+
+function castRefusal(player: HmpSpellPlayer, spell: string, name: string, cast?: HogwartsMpSpellCastInfo): HmpSpellCastRefusal | null {
+    // A Nox the server sent a moment ago, through a lock (putOutLumos, castRecord), puts a light out: never refused.
+    if (putsLumosOut(spell) && spells.noxPending(player)) return null;
     if (spells.casting.isLocked(player)) return "casting-locked";
+    if (spells.casting.isBlocked(player, spell)) return "spell-blocked";
+    if (spells.coolingDown(player, spell, name)) return "cooling-down";
     if (!cast?.target || !config.castTargets.enabled) return null;
     const range = Number(spells.definitions.get(spell)?.stats?.range);
     try {
@@ -200,17 +251,22 @@ function castRefusal(player: HmpSpellPlayer, spell: string, cast?: HogwartsMpSpe
 }
 
 const castWindows = new Map<number, { startedAt: number; count: number }>();
-// Every source is the caster's client's word, so every report stays advisory. The server still refuses a cast it
-// knows can't be: one under a casting lock, or one aimed at a target it can't reach.
-function reportSpell(eventName: "hmp:spells:cast" | "hmp:spells:stopped", player: HmpSpellPlayer, spell: string, name: string, cast?: HogwartsMpSpellCastInfo): void {
-    const now = Date.now();
+function withinCastRate(player: HmpSpellPlayer, now: number): boolean {
     const id = Number(player.id);
     const current = castWindows.get(id);
     const window = !current || now - current.startedAt >= 1000 ? { startedAt: now, count: 0 } : current;
     window.count++;
     castWindows.set(id, window);
-    if (window.count > config.maxCastReportsPerSecond) return;
-    const refusal = eventName === "hmp:spells:cast" ? castRefusal(player, spell, cast) : null;
+    return window.count <= config.maxCastReportsPerSecond;
+}
+
+// Every source is the caster's client's word, so every report stays advisory. The server still refuses a cast it
+// knows can't be: one under a casting lock, a block or a cooldown it set, or one aimed at a target it can't reach.
+function reportSpell(eventName: "hmp:spells:cast" | "hmp:spells:stopped", player: HmpSpellPlayer, spell: string, name: string, cast?: HogwartsMpSpellCastInfo): void {
+    const now = Date.now();
+    const id = Number(player.id);
+    if (!withinCastRate(player, now)) return;
+    const refusal = eventName === "hmp:spells:cast" ? castRefusal(player, spell, name, cast) : null;
     if (refusal) { refuseCast(player, spell, name, refusal, now); return; }
     const target = cast?.target;
     const lockId = spells.catalog.resolve(name);
@@ -240,6 +296,15 @@ Events.onClient("hmp-spells:cast", (player: HmpSpellPlayer, raw: unknown) => {
     // spellCast names a server-defined spell by its id, and the host reports that cast itself.
     if (spells.definitions.get(spell)) return;
     reportSpell("hmp:spells:cast", player, spell, String(payload.name || "").slice(0, 100));
+});
+// The client's game refused a cast under one of our blocks (ArcaneMP 1.17 or newer) and fizzled it there. Only a
+// spell the server blocks for this player counts, so it reports a refusal the server would have made itself.
+Events.onClient("hmp-spells:blocked", (player: HmpSpellPlayer, raw: unknown) => {
+    const payload = parsePayload(raw);
+    const spell = String(payload.spell || "").slice(0, 500);
+    const now = Date.now();
+    if (!spell || !withinCastRate(player, now) || !spells.casting.isBlocked(player, spell)) return;
+    refuseCast(player, spell, spells.definitions.get(spell) ? spell : String(payload.name || "").slice(0, 100), "spell-blocked", now, false);
 });
 // Only server-defined spells, checked against the host's own table, with the aim and wand tip.
 Events.on("playerSpellCast", (player: HmpSpellPlayer, spell: string, cast: HogwartsMpSpellCastInfo) => reportSpell("hmp:spells:cast", player, String(spell), String(spell), cast));

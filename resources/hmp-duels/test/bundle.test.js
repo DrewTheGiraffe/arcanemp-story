@@ -40,8 +40,12 @@ assert.strictEqual(serverExports.get("clash").status().state, "off");
 assert.deepStrictEqual(serverWarnings.filter((message) => /WandLink/.test(message)).length, 1);
 assert.match(serverWarnings[0], /HogwartsMP 1\.9/);
 assert.strictEqual(clashDefinition.id, "duel:clash");
-// The client's press is the only clash event the server takes from it.
-assert.deepStrictEqual([...clientEvents.keys()], ["hmp-duels:clash:push"]);
+// The client's press, and its key after a Controls-page rebind, are the only clash events the server takes from it.
+assert.deepStrictEqual([...clientEvents.keys()], ["hmp-duels:clash:push", "hmp-duels:clash:key", "hmp-duels:ready"]);
+// A client with the Controls page asks for the push key's default: none while clashes are off (here, without WandLink).
+const configSent = [];
+clientEvents.get("hmp-duels:ready")({ id: 7, emit: (event, payload) => configSent.push([event, payload]) });
+assert.deepStrictEqual(configSent, [["hmp-duels:clash:config", JSON.stringify({ key: "" })]]);
 assert.ok(serverHandlers.has("wandLinkEnded"));
 assert.strictEqual(serverExports.get("ranking").config().initialRating, 1000);
 // The ranking migrates its own tables when the resource starts.
@@ -63,7 +67,17 @@ definition.onCompleted(ko); timers.at(-1).handler();
 const clientHandlers = new Map(), calls = [], meters = [], warnings = [];
 global.Events = { on: (name, handler) => clientHandlers.set(name, handler), emitServer() {} };
 global.Pvp = { showMeter: (id) => { meters.push(id); return "ok"; } };
-delete global.Imports; delete global.LocalPlayer; global.Game = { notify: (value) => calls.push(value) };
+// hmp-lib's shortcuts: a labelled one is a Controls row on ArcaneMP 1.18, where the player may have rebound it.
+const shortcuts = new Map(), cleaned = [];
+let playerKey = null, unbound = false;
+const input = { shortcuts: {
+  register: (definition) => { shortcuts.set(definition.id, { ...definition }); return () => shortcuts.delete(definition.id); },
+  rebind: (id, key) => { shortcuts.get(id).key = key; return true; },
+  get: (id) => shortcuts.has(id) ? { key: playerKey || shortcuts.get(id).key, bound: !unbound } : null,
+}, cleanup: (resource) => cleaned.push(resource) };
+// An older host's client (no Keybinds) never reads hmp-lib, as before the Controls page.
+global.Imports = { get: () => { throw new Error("hmp-lib is not read without Keybinds"); } };
+delete global.LocalPlayer; global.Game = { notify: (value) => calls.push(value) };
 const realWarn = console.warn;
 console.warn = (...args) => warnings.push(args.join(" "));
 const clientBundle = path.resolve(__dirname, "..", "dist", "client.js");
@@ -89,13 +103,15 @@ clientHandlers.get("hmp-duels:end")({ result: "cancelled" });
 clientHandlers.get("hmp-duels:dodge")({ enabled: false });
 clientHandlers.get("resourceStop")("hmp-duels");
 assert.deepStrictEqual(dodgeCalls, [false, true, false, true]);
-// Wand clash: the client binds the server's push key, sends presses no faster than the server takes them, and holds
-// its input only while the server stuns it; hmp-ui's contest strip, driven by the server, shows the rest.
+// Wand clash on an older host: the client binds the server's push key for each clash, sends presses no faster than the
+// server takes them, and holds its input only while the server stuns it; hmp-ui's contest strip shows the rest.
 const binds = [], pushes = [], inputs = [];
 global.Key = { bind: (key, state, handler) => { binds.push([key, state, handler]); return true; }, unbind: (key) => { binds.push(["unbind", key]); return true; } };
 global.Events.emitServer = (name, payload) => pushes.push([name, payload]);
 global.LocalPlayer = { ...global.LocalPlayer, stopPlayerInput: () => inputs.push("stop"), restorePlayerInput: () => inputs.push("restore") };
 calls.length = 0;
+clientHandlers.get("hmp-duels:clash:config")(JSON.stringify({ key: "e" }));
+assert.deepStrictEqual(binds, [], "no key is held between clashes");
 clientHandlers.get("hmp-duels:clash:start")(JSON.stringify({ opponentName: "Rival", key: "f", minPushIntervalMs: 75 }));
 assert.deepStrictEqual(binds[0].slice(0, 2), ["f", "down"]);
 assert.deepStrictEqual(calls, [], "the strip, not a game notice, shows the clash");
@@ -108,6 +124,45 @@ clientHandlers.get("hmp-duels:clash:stun")(JSON.stringify({ seconds: 4 }));
 clientHandlers.get("hmp-duels:clash:stun")(JSON.stringify({ seconds: 0 }));
 clientHandlers.get("resourceStop")("hmp-duels");
 assert.deepStrictEqual(inputs, ["stop", "restore"]);
+
+// ArcaneMP 1.18: the push key is an hmp-lib shortcut, a Controls row with the server's key as its default, offered once
+// the server says clashes are on.
+global.Keybinds = { define() {}, undefine() {}, getKey: () => null };
+global.Imports = { get: () => ({ input }) };
+pushes.length = 0; binds.length = 0;
+delete require.cache[clientBundle];
+require(clientBundle);
+assert.deepStrictEqual(pushes, [["hmp-duels:ready", undefined]], "the client asks for the push key's default");
+assert.strictEqual(shortcuts.has("clash-push"), false, "no row before the server answers");
+clientHandlers.get("hmp-duels:clash:config")(JSON.stringify({ key: "" }));
+assert.strictEqual(shortcuts.has("clash-push"), false, "no row while clashes are off");
+clientHandlers.get("hmp-duels:clash:config")(JSON.stringify({ key: "Q" }));
+const push = shortcuts.get("clash-push");
+const pressPush = () => { if (push.when()) push.handler(push.key, "down"); };
+assert.deepStrictEqual([push.resource, push.key, push.label, push.category], ["hmp-duels", "q", "Push in a wand clash", "Duels"], "pushKey is the default before any clash");
+pressPush();
+assert.deepStrictEqual(pushes.length, 1, "outside a clash the key does nothing");
+clientHandlers.get("hmp-duels:clash:start")(JSON.stringify({ opponentName: "Rival", key: "f", minPushIntervalMs: 75 }));
+assert.strictEqual(push.key, "f", "a new pushKey moves the default");
+assert.deepStrictEqual(binds, [], "a row needs no Key.bind of its own");
+pressPush(); pressPush();
+assert.deepStrictEqual(pushes.slice(1), [["hmp-duels:clash:push", undefined]], "the key is unchanged, so nothing reports it");
+clientHandlers.get("hmp-duels:clash:end")(JSON.stringify({ result: "lost", opponentName: "Rival", healthLost: 50 }));
+pressPush();
+assert.strictEqual(pushes.length, 2, "after the clash the key does nothing");
+// A player who rebound it on the Controls page pushes with their own key, and the server's strip is told which, or
+// that the row sits on no key the client can name.
+playerKey = "g";
+clientHandlers.get("hmp-duels:clash:start")(JSON.stringify({ opponentName: "Rival", key: "f", minPushIntervalMs: 75 }));
+assert.deepStrictEqual(pushes.at(-1), ["hmp-duels:clash:key", JSON.stringify({ key: "g" })]);
+clientHandlers.get("hmp-duels:clash:end")(JSON.stringify({ result: "won", opponentName: "Rival" }));
+playerKey = null; unbound = true;
+clientHandlers.get("hmp-duels:clash:start")(JSON.stringify({ opponentName: "Rival", key: "f", minPushIntervalMs: 75 }));
+assert.deepStrictEqual(pushes.at(-1), ["hmp-duels:clash:key", JSON.stringify({ bound: false })]);
+clientHandlers.get("hmp-duels:clash:end")(JSON.stringify({ result: "won", opponentName: "Rival" }));
+clientHandlers.get("resourceStop")("hmp-duels");
+assert.ok(cleaned.includes("hmp-duels"), "stopping takes the key off the Controls page");
+delete global.Keybinds;
 console.warn = realWarn;
 
 // cosmeticGear, off by default, makes a new host's duelist's gear cosmetic for the duel and gives their own rules back

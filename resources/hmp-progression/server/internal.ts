@@ -28,6 +28,10 @@ export interface ProgressionConfig {
     flooFlames: boolean;
     /** Keep each character's Field Guide collections and challenges and restore them when it loads. */
     fieldGuide: boolean;
+    /** Keep each character's game save rows and completed beacons, as its game reports them, and give them back when it loads. */
+    gameSave: boolean;
+    /** The most save rows, and the most beacons, kept per character. */
+    gameSaveLimit: number;
 }
 
 export interface RewardDraft {
@@ -52,6 +56,13 @@ export interface TalentMutation {
     reason: string;
 }
 
+/** One row of the game's misc save data, as playerSaveDataWritten reports it and player.setSaveData writes it. */
+export interface GameSaveRow {
+    owner: string;
+    name: string;
+    value: string;
+}
+
 export interface ProgressionRepository {
     migrate(migrations: HmpMySQLMigration[]): Promise<unknown>;
     profile(characterId: number, tx?: HmpMySQLTransaction, lock?: boolean): Promise<HmpProgressionProfile>;
@@ -73,6 +84,14 @@ export interface ProgressionRepository {
     dimFlooFlames(characterId: number, ids: string[]): Promise<number>;
     fieldGuide(characterId: number): Promise<string | null>;
     saveFieldGuide(characterId: number, snapshotJson: string): Promise<void>;
+    /** A character's kept game save rows, at most `limit`. */
+    saveRows(characterId: number, limit: number): Promise<GameSaveRow[]>;
+    /** Keeps a row, replacing its value; false when it is new and the character already keeps `limit` rows. */
+    writeSaveRow(characterId: number, row: GameSaveRow, limit: number): Promise<boolean>;
+    /** A character's kept completed beacons, at most `limit`. */
+    beacons(characterId: number, limit: number): Promise<string[]>;
+    /** Keeps a completed beacon; false when it is new and the character already keeps `limit` beacons. */
+    completeBeacon(characterId: number, name: string, limit: number): Promise<boolean>;
 }
 
 export interface ProgressionDependencies {
@@ -111,6 +130,28 @@ export interface FlooFlames {
     characterLoaded(player: Player): Promise<void>;
     unlocked(player: Player, unlock: unknown): Promise<void>;
     disconnect(player: Player): void;
+}
+
+export interface GameSaveDependencies {
+    repository: Pick<ProgressionRepository, "saveRows" | "writeSaveRow" | "beacons" | "completeBeacon">;
+    core: Core;
+    logger: Logger;
+    enabled: boolean;
+    limit: number;
+    /** Resolves once the schema is migrated. */
+    ready(): Promise<void>;
+    now?: () => number;
+}
+
+export interface GameSave {
+    characterLoaded(player: Player): Promise<void>;
+    /** The host's playerSaveDataWritten. */
+    saveDataWritten(player: Player, owner: unknown, name: unknown, value: unknown): void;
+    /** The host's playerBeaconCompleted. */
+    beaconCompleted(player: Player, name: unknown): void;
+    disconnect(player: Player): void;
+    /** Resolves once every accepted report is written. */
+    idle(): Promise<void>;
 }
 
 export interface FieldGuideDependencies {

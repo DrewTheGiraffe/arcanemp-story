@@ -16,7 +16,16 @@ interface KeyApi {
 interface GameApi { lockControls(locked: boolean): void; areControlsLocked(): boolean }
 interface ConsoleApi { warn(...args: unknown[]): void; error(...args: unknown[]): void }
 
-interface ShortcutRecord extends HmpShortcutInfo {
+/** ArcaneMP 1.18 or newer: rows of the game's Controls page; presses reach only the resource that defined them. */
+interface KeybindsApi {
+    define(id: string, options: { label: string; category: string; key: string }): void;
+    undefine(id: string): void;
+    getKey(id: string): string | null;
+}
+
+interface EventsApi { on(eventName: string, listener: (id: string) => unknown): void }
+
+interface ShortcutRecord extends Omit<HmpShortcutInfo, "bound"> {
     when?: () => boolean;
     handler: (key: string, state: "down" | "up") => unknown;
     sequence: number;
@@ -24,12 +33,18 @@ interface ShortcutRecord extends HmpShortcutInfo {
 
 const OWNER_PART = /^[a-z0-9][a-z0-9_.:-]{0,63}$/i;
 
-function createInputApi(options: { key: KeyApi; game: GameApi; console?: ConsoleApi }): HmpInputApi & { stop(): void } {
+const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
+function createInputApi(options: { key: KeyApi; game: GameApi; console?: ConsoleApi; keybinds?: KeybindsApi | null; events?: EventsApi }): HmpInputApi & { stop(): void } {
     const { key, game } = options;
     const output = options.console || console;
+    // hmp-lib defines every keybind itself and hears its presses, then dispatches them by id like any other shortcut.
+    const keybinds = options.events && options.keybinds && (["define", "undefine", "getKey"] as const).every((name) => typeof options.keybinds![name] === "function")
+        ? options.keybinds : null;
     const controlOwners = new Map<string, HmpInputOwner>();
     const shortcuts = new Map<string, ShortcutRecord>();
     const buckets = new Map<string, (key: string, state: "down" | "up") => void>();
+    const byKeybind = new Map<string, ShortcutRecord>();
     const warnedConflicts = new Set<string>();
     let sequence = 0;
     let conflicts = 0;
@@ -61,8 +76,30 @@ function createInputApi(options: { key: KeyApi; game: GameApi; console?: Console
         return state;
     }
 
+    function normalizeText(value: unknown): string | undefined {
+        const result = typeof value === "string" ? value.trim() : "";
+        return result || undefined;
+    }
+
+    /**
+     * The key a shortcut fires on now. A keybind's is the player's pick from Controls, read when needed since a
+     * rebind raises no event; null when it sits on nothing Key.bind can name.
+     */
+    function currentKey(record: ShortcutRecord): string | null {
+        if (!record.keybind || !keybinds) return record.key;
+        try {
+            const bound = keybinds.getKey(record.keybind);
+            return typeof bound === "string" && bound ? bound.toLowerCase() : null;
+        } catch (_) { return null; }
+    }
+
+    /** A row the player left on no key Key.bind can name reports its default key and `bound: false`. */
     function info(record: ShortcutRecord): HmpShortcutInfo {
-        return { id: record.id, resource: record.resource, key: record.key, state: record.state, priority: record.priority, enabled: record.enabled };
+        const current = currentKey(record);
+        return {
+            id: record.id, resource: record.resource, key: current || record.key, bound: current !== null, state: record.state, priority: record.priority, enabled: record.enabled,
+            ...(record.label ? { label: record.label } : {}), ...(record.category ? { category: record.category } : {}), keybind: record.keybind,
+        };
     }
 
     function eligible(record: ShortcutRecord, state: "down" | "up"): boolean {
@@ -74,9 +111,15 @@ function createInputApi(options: { key: KeyApi; game: GameApi; console?: Console
         }
     }
 
+    function run(record: ShortcutRecord, physicalKey: string, state: "down" | "up"): void {
+        try { record.handler(physicalKey, state); }
+        catch (error) { output.error(`[hmp-input] ${record.resource}:${record.id} handler failed`, error); }
+    }
+
+    /** A Key.bind press: the highest-priority eligible Key.bind shortcut on that key runs; a tie runs none. */
     function dispatch(physicalKey: string, state: "down" | "up"): void {
         const candidates = [...shortcuts.values()]
-            .filter((record) => record.key === physicalKey && eligible(record, state))
+            .filter((record) => !record.keybind && record.key === physicalKey && eligible(record, state))
             .sort((left, right) => right.priority - left.priority || left.sequence - right.sequence);
         if (!candidates.length) return;
         if (candidates.length > 1 && candidates[0].priority === candidates[1].priority) {
@@ -89,9 +132,23 @@ function createInputApi(options: { key: KeyApi; game: GameApi; console?: Console
             }
             return;
         }
-        const selected = candidates[0];
-        try { selected.handler(physicalKey, state); }
-        catch (error) { output.error(`[hmp-input] ${selected.resource}:${selected.id} handler failed`, error); }
+        run(candidates[0], physicalKey, state);
+    }
+
+    /**
+     * A keybind press is already resolved to its row by the game's Controls page, whichever of the player's keys
+     * sent it (getKey names only one of a primary and an alternative), so it runs that row's shortcut alone and is
+     * never ranked against Key.bind shortcuts.
+     */
+    function keybindEdge(id: unknown, state: "down" | "up"): void {
+        if (stopped) return;
+        const record = byKeybind.get(String(id));
+        if (record && eligible(record, state)) run(record, currentKey(record) || record.key, state);
+    }
+
+    if (keybinds) {
+        options.events!.on("keybindPressed", (id) => keybindEdge(id, "down"));
+        options.events!.on("keybindReleased", (id) => keybindEdge(id, "up"));
     }
 
     function ensureBucket(physicalKey: string): void {
@@ -101,8 +158,35 @@ function createInputApi(options: { key: KeyApi; game: GameApi; console?: Console
         buckets.set(physicalKey, handler);
     }
 
+    /** Puts a labelled shortcut on the Controls page; false when the host has none or refuses it (escape, f9, f12, the wheel, a 257th). */
+    function defineKeybind(record: ShortcutRecord, defaultKey: string): boolean {
+        if (!keybinds || !record.label) return false;
+        const id = record.keybind || `${record.resource}.${record.id}`;
+        const holder = byKeybind.get(id);
+        if (holder && holder !== record) {
+            output.warn(`[hmp-input] ${record.resource}:${record.id} stays on Key.bind '${defaultKey}', off the Controls page: ${holder.resource}:${holder.id} already holds the row '${id}'`);
+            return false;
+        }
+        try { keybinds.define(id, { label: record.label, category: record.category || record.resource, key: defaultKey }); }
+        catch (error) {
+            output.warn(`[hmp-input] ${record.resource}:${record.id} stays on Key.bind '${defaultKey}', off the Controls page: ${messageOf(error)}`);
+            return false;
+        }
+        record.keybind = id;
+        byKeybind.set(id, record);
+        return true;
+    }
+
+    function dropKeybind(record: ShortcutRecord): void {
+        if (!record.keybind) return;
+        byKeybind.delete(record.keybind);
+        try { keybinds?.undefine(record.keybind); }
+        catch (error) { output.error(`[hmp-input] could not remove keybind ${record.keybind}`, error); }
+        record.keybind = null;
+    }
+
     function removeBucketIfEmpty(physicalKey: string): void {
-        if ([...shortcuts.values()].some((record) => record.key === physicalKey)) return;
+        if ([...shortcuts.values()].some((record) => !record.keybind && record.key === physicalKey)) return;
         const handler = buckets.get(physicalKey);
         if (!handler) return;
         try { key.unbind(physicalKey, "both", handler); }
@@ -141,12 +225,14 @@ function createInputApi(options: { key: KeyApi; game: GameApi; console?: Console
         const value = owner(raw);
         if (shortcuts.has(value.key)) throw new Error(`shortcut '${value.key}' is already registered`);
         const physicalKey = normalizeKey(raw.key);
-        ensureBucket(physicalKey);
-        shortcuts.set(value.key, {
+        const record: ShortcutRecord = {
             id: value.id, resource: value.resource, key: physicalKey, state: normalizeState(raw.state),
             priority: Math.max(-1000, Math.min(1000, Math.trunc(Number(raw.priority)) || 0)), enabled: raw.enabled !== false,
+            label: normalizeText(raw.label), category: normalizeText(raw.category), keybind: null,
             when: raw.when, handler: raw.handler, sequence: ++sequence,
-        });
+        };
+        if (!defineKeybind(record, physicalKey)) ensureBucket(physicalKey);
+        shortcuts.set(value.key, record);
         let active = true;
         return () => {
             if (!active) return false;
@@ -159,10 +245,14 @@ function createInputApi(options: { key: KeyApi; game: GameApi; console?: Console
         const normalizedId = part(id, "shortcut id");
         const matches = [...shortcuts.entries()].filter(([, record]) => record.id === normalizedId && (!resource || record.resource === part(resource, "resource")));
         if (matches.length !== 1) return false;
-        const [recordKey, record] = matches[0];
-        shortcuts.delete(recordKey);
-        removeBucketIfEmpty(record.key);
+        forget(...matches[0]);
         return true;
+    }
+
+    function forget(recordKey: string, record: ShortcutRecord): void {
+        shortcuts.delete(recordKey);
+        if (record.keybind) dropKeybind(record);
+        else removeBucketIfEmpty(record.key);
     }
 
     function setEnabled(id: string, enabled: boolean, resource?: string): boolean {
@@ -177,10 +267,13 @@ function createInputApi(options: { key: KeyApi; game: GameApi; console?: Console
         if (!record) return false;
         const next = normalizeKey(physicalKey);
         if (next === record.key) return true;
+        // A keybind takes the new key as its default; a key the player picked in Controls still wins.
+        if (record.keybind && defineKeybind(record, next)) { record.key = next; return true; }
         ensureBucket(next);
         const previous = record.key;
         record.key = next;
-        removeBucketIfEmpty(previous);
+        if (record.keybind) dropKeybind(record);
+        else removeBucketIfEmpty(previous);
         return true;
     }
 
@@ -189,8 +282,7 @@ function createInputApi(options: { key: KeyApi; game: GameApi; console?: Console
         let removed = 0;
         for (const [recordKey, record] of [...shortcuts]) {
             if (record.resource !== name) continue;
-            shortcuts.delete(recordKey);
-            removeBucketIfEmpty(record.key);
+            forget(recordKey, record);
             removed++;
         }
         let controlRemoved = false;
@@ -211,6 +303,7 @@ function createInputApi(options: { key: KeyApi; game: GameApi; console?: Console
             try { key.unbind(physicalKey, "both", handler); } catch (_) {}
         }
         buckets.clear();
+        for (const record of shortcuts.values()) dropKeybind(record);
         shortcuts.clear();
         if (nativeControlLock) { game.lockControls(false); nativeControlLock = false; }
         controlOwners.clear();
@@ -233,7 +326,7 @@ function createInputApi(options: { key: KeyApi; game: GameApi; console?: Console
             isDown: (physicalKey: string) => key.isDown(normalizeKey(physicalKey)),
         }),
         cleanup,
-        status: () => ({ controlOwners: controlOwners.size, shortcuts: shortcuts.size, physicalKeys: buckets.size, conflicts }),
+        status: () => ({ controlOwners: controlOwners.size, shortcuts: shortcuts.size, physicalKeys: buckets.size, keybinds: byKeybind.size, conflicts }),
         stop,
     });
 }

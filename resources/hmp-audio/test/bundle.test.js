@@ -118,7 +118,18 @@ const clientExports = new Map();
 const clientHandlers = new Map();
 const clientEmits = [];
 global.Exports = { register: (name, value) => clientExports.set(name, value) };
-global.Imports = { get: () => ({ logger: { create: () => logger } }) };
+// hmp-lib's shortcuts, used only with the Controls page (ArcaneMP 1.18): a labelled one is a row the player can rebind.
+const registered = [];
+const rows = new Map();
+const shortcuts = {
+    register(definition) {
+        if (definition.key === "badkey") throw new Error("unknown key");
+        registered.push(definition);
+        rows.set(definition.key, definition.handler);
+        return () => rows.delete(definition.key);
+    },
+};
+global.Imports = { get: () => ({ logger: { create: () => logger }, input: { shortcuts } }) };
 global.Events = {
     on: (name, handler) => clientHandlers.set(name, handler),
     emitServer: (name, payload) => clientEmits.push({ name, payload }),
@@ -175,6 +186,7 @@ clientHandlers.get("hmp-audio:voice-keys")(keys);
 clientHandlers.get("hmp-audio:voice-keys")(keys);
 assert.deepStrictEqual([...bindings.keys()], ["pageup", "pagedown"], "the server's two keys are bound");
 assert.strictEqual(binds, 2, "keys sent again on each step of a join are not bound again");
+assert.deepStrictEqual(registered, [], "an older host binds the keys with Key.bind, outside hmp-lib's shortcuts");
 bindings.get("pageup")();
 assert.deepStrictEqual(volumes, [1.3], "the first press starts from the gain the host already holds");
 clientHandlers.get("hmp-audio:voice-volume")(JSON.stringify({ volume: 1.5 }));
@@ -201,4 +213,25 @@ bindings.get("num2")();
 assert.strictEqual(volumes.at(-1), 1.65, "the step comes from the config");
 clientHandlers.get("hmp-audio:voice-keys")(JSON.stringify({ upKey: "badkey", downKey: "f9", step: 10 }));
 assert.deepStrictEqual([...bindings.keys()], ["f9"], "a key the host does not know is skipped, the other still works");
+clientHandlers.get("resourceStop")("hmp-audio");
+
+// On ArcaneMP 1.18 the keys are Controls rows the player can rebind, with the server's keys as defaults.
+global.Keybinds = { define() {}, undefine() {}, getKey: () => null };
+bindings.clear(); binds = 0;
+delete require.cache[path.resolve(__dirname, "..", "dist", "client.js")];
+require(path.resolve(__dirname, "..", "dist", "client.js"));
+clientHandlers.get("hmp-audio:voice-keys")(keys);
+clientHandlers.get("hmp-audio:voice-keys")(keys);
+assert.strictEqual(binds, 0, "no Key.bind of their own");
+assert.deepStrictEqual(registered.map(({ resource, id, key, label, category }) => [resource, id, key, label, category]), [
+    ["hmp-audio", "voice-up", "pageup", "Turn voices up", "Voice chat"],
+    ["hmp-audio", "voice-down", "pagedown", "Turn voices down", "Voice chat"],
+]);
+const before = volumes.length;
+rows.get("pageup")();
+assert.strictEqual(volumes.length, before + 1, "a row's press turns the voices up");
+clientHandlers.get("hmp-audio:voice-keys")(JSON.stringify({ upKey: "num8", downKey: "num2", step: 25 }));
+assert.deepStrictEqual([...rows.keys()], ["num8", "num2"], "new defaults replace the old rows");
+clientHandlers.get("resourceStop")("hmp-audio");
+delete global.Keybinds;
 console.log("hmp-audio bundle contract passed");

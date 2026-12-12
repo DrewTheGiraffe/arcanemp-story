@@ -24,7 +24,7 @@ function configWith(name: string, value: Record<string, unknown>) {
 
 // Defaults keep today's behaviour: nothing locks on its own, and no cast target is checked until castTargets.enabled.
 const defaults = configWith("defaults", {});
-assert.deepStrictEqual(defaults.castingLock, { enabled: true, aim: true, whileDowned: false, whileHeldBy: [] });
+assert.deepStrictEqual(defaults.castingLock, { enabled: true, aim: true, whileDowned: false, whileHeldBy: [], putOutLumos: false });
 assert.deepStrictEqual(defaults.castTargets, { enabled: false, maxDistance: 8000, rangeSlack: 500 });
 assert.strictEqual(defaults.fizzleRefusedCasts, true);
 const tuned = configWith("tuned", {
@@ -32,7 +32,7 @@ const tuned = configWith("tuned", {
     castingLock: { whileDowned: true, whileHeldBy: ["hmp-admin", "hmp-admin"] },
     castTargets: { enabled: true, maxDistance: -1, rangeSlack: 250 },
 });
-assert.deepStrictEqual(tuned.castingLock, { enabled: true, aim: true, whileDowned: true, whileHeldBy: ["hmp-admin"] }, "a partial block keeps the other defaults");
+assert.deepStrictEqual(tuned.castingLock, { enabled: true, aim: true, whileDowned: true, whileHeldBy: ["hmp-admin"], putOutLumos: false }, "a partial block keeps the other defaults");
 assert.deepStrictEqual(tuned.castTargets, { enabled: true, maxDistance: 8000, rangeSlack: 250 }, "a bad distance falls back");
 assert.strictEqual(tuned.fizzleRefusedCasts, false);
 assert.strictEqual(configWith("partial-targets", { castTargets: { maxDistance: 4000 } }).castTargets.enabled, false, "only an explicit true turns the target check on");
@@ -72,7 +72,36 @@ locks.stop();
 assert.strictEqual(locks.lock(player, { resource: "hmp-arena" }), false, "a stopped service refuses locks");
 const off = createCastingLocks<HmpSpellPlayer>({ enabled: false, send: () => assert.fail("a disabled lock sends nothing") });
 assert.strictEqual(off.lock(player, { resource: "hmp-arena" }), false);
+assert.strictEqual(off.block(player, { resource: "hmp-arena", spells: ["DA_LumosSpellRecord"] }), false);
 assert.strictEqual(off.enabled(), false);
+
+// Blocks: owner-keyed like locks, and the client is sent every spell any of them refuses.
+const blockSent: Array<{ id: number; spells: string[] }> = [];
+const blocking = createCastingLocks<HmpSpellPlayer>({ enabled: true, send: () => undefined, sendBlocks: (target, spells) => blockSent.push({ id: target.id, spells }), now: () => 0 });
+assert.strictEqual(blocking.block(player, { resource: "hmp-arena", spells: ["DA_LumosSpellRecord", "da_lumosspellrecord", "Firestorm"], reason: "dark round" }), true);
+assert.deepStrictEqual(blockSent.splice(0), [{ id: 7, spells: ["DA_LumosSpellRecord", "Firestorm"] }]);
+assert.strictEqual(blocking.block(player, { resource: "hmp-arena", spells: ["DA_LumosSpellRecord", "Firestorm"], reason: "dark round" }), false, "the same block again changes nothing");
+assert.strictEqual(blocking.block(player, { resource: "hmp-jail", spells: ["/Game/Spells/Accio/DA_AccioSpellRecord.DA_AccioSpellRecord", "firestorm"] }), true);
+assert.deepStrictEqual(blockSent.splice(0), [{ id: 7, spells: ["DA_LumosSpellRecord", "Firestorm", "/Game/Spells/Accio/DA_AccioSpellRecord.DA_AccioSpellRecord"] }]);
+assert.strictEqual(blocking.isBlocked(player, "/Game/Spells/Lumos/DA_LumosSpellRecord.DA_LumosSpellRecord"), true, "a reported path matches its object name");
+assert.strictEqual(blocking.isBlocked(player, "/Game/Spells/Accio/DA_AccioSpellRecord"), true, "a package path matches the full path");
+assert.strictEqual(blocking.isBlocked(player, "FIRESTORM"), true);
+assert.strictEqual(blocking.isBlocked(player, "/Game/Spells/Incendio/DA_IncendioSpellRecord"), false);
+assert.strictEqual(blocking.isBlocked(other, "Firestorm"), false);
+assert.strictEqual(blocking.isLocked(player), false, "a block is no lock");
+assert.deepStrictEqual(blocking.blocks(player).map((entry) => `${entry.resource}:${entry.id}`), ["hmp-arena:default", "hmp-jail:default"]);
+assert.strictEqual(blocking.unblock(player, "hmp-arena"), true);
+assert.deepStrictEqual(blockSent.splice(0), [{ id: 7, spells: ["/Game/Spells/Accio/DA_AccioSpellRecord.DA_AccioSpellRecord", "firestorm"] }], "the jail's block stands after the arena lets go");
+assert.strictEqual(blocking.isBlocked(player, "DA_LumosSpellRecord"), false);
+assert.throws(() => blocking.block(player, { resource: "hmp-arena", spells: [] }), /1-128 spell names/);
+assert.throws(() => blocking.block(player, { resource: "hmp-arena", spells: ["bad spell"] }), /is invalid/);
+blocking.sync(player);
+assert.deepStrictEqual(blockSent.splice(0), [{ id: 7, spells: ["/Game/Spells/Accio/DA_AccioSpellRecord.DA_AccioSpellRecord", "firestorm"] }], "a restarted client gets its blocks back");
+assert.strictEqual(blocking.clear("hmp-jail"), 1);
+assert.deepStrictEqual(blockSent.splice(0), [{ id: 7, spells: [] }], "the last block going sends an empty list");
+blocking.block(player, { resource: "hmp-arena", spells: ["Firestorm"] });
+blocking.forget(player);
+assert.strictEqual(blocking.isBlocked(player, "Firestorm"), false, "a disconnect forgets the player's blocks");
 
 // Target check: the server's own world, not the caster's report.
 const at = (x: number, world = 0, area = "Overland") => ({ position: { x, y: 0, z: 0 }, virtualWorld: world, location: () => ({ areaId: area }) });
@@ -139,5 +168,70 @@ assert.deepStrictEqual(older.apply({ casting: true, aim: true }), { casting: tru
 assert.strictEqual(older.fizzle(), false);
 const throwing = createCastingClient({ player: { setCastingEnabled() { throw new Error("no pawn"); } }, spells: null, log: () => undefined });
 assert.doesNotThrow(() => throwing.apply({ casting: true }));
+
+// Client blocks: one host block holding every spell the server sends; a 1.16 client keeps the list without it.
+const hostBlocks: string[] = [];
+const blocker = createCastingClient({ player: host, spells: {
+    blockCasts: (spells, options) => { hostBlocks.push(`block ${spells?.join(",")} ${options?.fizzle}`); },
+    unblockCasts: () => { hostBlocks.push("unblock"); return true; },
+} });
+assert.deepStrictEqual(blocker.applyBlocks(JSON.stringify({ spells: ["DA_LumosSpellRecord", "Firestorm", 5], fizzle: true })), ["DA_LumosSpellRecord", "Firestorm"]);
+assert.deepStrictEqual(hostBlocks.splice(0), ["block DA_LumosSpellRecord,Firestorm true"]);
+blocker.applyBlocks({ spells: [] });
+assert.deepStrictEqual(hostBlocks.splice(0), ["unblock"]);
+blocker.applyBlocks({ spells: [] });
+assert.deepStrictEqual(hostBlocks.splice(0), [], "nothing held, nothing to end");
+blocker.applyBlocks({ spells: ["Firestorm"] });
+hostBlocks.length = 0;
+blocker.stop();
+assert.deepStrictEqual(hostBlocks.splice(0), ["unblock"], "stopping ends the block");
+assert.deepStrictEqual(blocker.blocked(), []);
+assert.deepStrictEqual(older.applyBlocks({ spells: ["Firestorm"] }), ["Firestorm"], "a 1.16 client keeps the list; the server refuses the casts");
+
+// Nox: a lock that begins puts out a lit Lumos only when the server asks, and holds casting once Lumos is out or a
+// moment has passed, so the hold can't cut Nox short.
+const steps: string[] = [];
+const noxTimers: Array<() => void> = [];
+let noxClock = 0;
+const noxer = createCastingClient({
+    player: { setCastingEnabled: (enabled: boolean) => steps.push(`casting ${enabled}`), setAimEnabled: () => undefined },
+    spells: { castRecord: (spell: string) => { steps.push(`cast ${spell}`); return { accepted: true }; } },
+    setTimer: (handler) => { noxTimers.push(handler); return noxTimers.length; },
+    clearTimer: () => { noxTimers.length = 0; },
+    now: () => noxClock,
+});
+noxer.apply({ casting: true, nox: true });
+assert.deepStrictEqual(steps.splice(0), ["casting false"], "no Lumos lit, nothing to put out");
+noxer.apply({ casting: false });
+noxer.noteCast("/Game/Spells/Lumos/DA_LumosSpellRecord");
+noxer.apply({ casting: true });
+assert.deepStrictEqual(steps.splice(0), ["casting true", "casting false"], "off unless the server turns it on");
+noxer.apply({ casting: false });
+noxer.apply({ casting: true, nox: true });
+assert.deepStrictEqual(steps.splice(0), ["casting true", "cast Nox"], "the hold waits for Nox");
+assert.deepStrictEqual(noxer.state(), { casting: true, aim: false }, "the server's word stands meanwhile");
+noxer.noteStop("/Game/Spells/Lumos/DA_LumosSpellRecord");
+assert.deepStrictEqual(steps.splice(0), ["casting false"], "Lumos going out holds casting at once");
+assert.strictEqual(noxTimers.length, 0);
+// Its own Nox, reported as Lumos or as Nox, lights nothing and is not relayed; a moment later a Lumos cast is the player's.
+assert.strictEqual(noxer.noteCast("/Game/Spells/Lumos/DA_LumosSpellRecord"), false);
+assert.strictEqual(noxer.noteCast("Nox"), false);
+noxer.apply({ casting: false });
+noxClock += 1500;
+assert.strictEqual(noxer.noteCast("/Game/Spells/Lumos/DA_LumosSpellRecord"), true);
+assert.strictEqual(noxer.noteCast("/Game/Spells/Accio/DA_AccioSpellRecord"), true);
+noxer.apply({ casting: true, nox: true });
+assert.strictEqual(noxTimers.length, 1);
+noxTimers.shift()!();
+assert.deepStrictEqual(steps.splice(0), ["casting true", "cast Nox", "casting false"], "or after a moment, whatever Lumos did");
+noxer.noteStop("/Game/Spells/Lumos/DA_LumosSpellRecord");
+// The server's own casts: refused under a lock but Nox, and nothing on a host without castRecord.
+assert.strictEqual(noxer.castRecord(JSON.stringify({ spell: "Accio" })), false);
+assert.strictEqual(noxer.castRecord(JSON.stringify({ spell: "Nox" })), true);
+noxer.apply({ casting: false });
+steps.length = 0;
+assert.strictEqual(noxer.castRecord({ spell: "Accio" }), true);
+assert.deepStrictEqual(steps, ["cast Accio"]);
+assert.strictEqual(older.castRecord({ spell: "Nox" }), false);
 
 console.log("hmp-spells casting tests passed");

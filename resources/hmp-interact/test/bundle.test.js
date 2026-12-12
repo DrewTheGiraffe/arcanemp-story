@@ -50,6 +50,7 @@ assert.deepStrictEqual([...serverExports.keys()], ["register", "unregister", "ge
 assert.ok(serverHandlers.has("client:hmp-interact:ready"));
 assert.ok(serverHandlers.has("client:hmp-interact:trigger"));
 assert.ok(serverHandlers.has("client:hmp-interact:stand"));
+assert.ok(serverHandlers.has("playerDetached"), "the host reports a rider's stand-up");
 serverExports.get("register")({
     id: "smoke.prop", resource: "smoke", label: "Prop", position: { x: 0, y: 0, z: 0 }, handler() {},
     object: { model: "/Game/Smoke.Smoke", streamRange: 20000, drawDistance: 0, material: "/Game/M_Smoke.M_Smoke" },
@@ -100,7 +101,10 @@ global.Imports = { get: (name) => {
     throw new Error(`Unexpected client import ${name}`);
 } };
 const followed = [];
-global.Hud = { showPrompt() {}, showPromptOn: (...args) => { followed.push(args); return true; }, hidePrompt: () => { hidden = true; } };
+const prompted = [];
+// A host before the Controls page (no Keybinds) keeps the plain "F", whatever the layout calls the key.
+global.Key = { getLabel: () => "\u0410" };
+global.Hud = { showPrompt: (...args) => { prompted.push(args); }, showPromptOn: (...args) => { followed.push(args); return true; }, hidePrompt: () => { hidden = true; } };
 global.LocalPlayer = {
     getPosition: () => ({ x: 0, y: 0, z: 0 }),
     anchor: (at) => { anchors.push(["anchor", at]); return true; },
@@ -123,6 +127,7 @@ clientHandlers.get("hmp-interact:snapshot")({ revision: 1, outlines: true, inter
 ] });
 assert.deepStrictEqual(shapes, ["radius:smoke", "prompt:smoke"]);
 assert.deepStrictEqual(swallowed, [["f", true]], "F is the interaction's while its prompt shows");
+assert.deepStrictEqual(prompted.at(-1), ["F", "Smoke", 0, 0, 50]);
 clientHandlers.get("hmp-interact:snapshot")({ revision: 1, interactions: [
     { id: "smoke", label: "Smoke", position: { x: 0, y: 0, z: 0 }, promptDistance: 100, promptOffsetZ: 50, priority: 0 },
 ] });

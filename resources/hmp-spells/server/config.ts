@@ -1,6 +1,6 @@
 import catalogModule = require("../shared/catalog");
 import type { HmpLibServer } from "../../hmp-lib/types";
-import type { HmpDefinedSpell, HmpSpellLesson, HmpSpellLessonDefinition, HmpSpellPlayer, HmpSpellRule } from "../types";
+import type { HmpDefinedSpell, HmpDefinedSpellCategory, HmpSpellLesson, HmpSpellLessonDefinition, HmpSpellPlayer, HmpSpellRule } from "../types";
 import type { SpellConfig } from "./internal";
 
 const { createCatalog, resolveSpell } = catalogModule;
@@ -62,7 +62,10 @@ function normalizeRule(raw: unknown, index: number, defaultResource = "hmp-spell
     return rule;
 }
 
-// Shape only: the host owns the rest (a real base, stat and part names, text limits) and throws on it.
+const CATEGORIES: ReadonlyArray<HmpDefinedSpellCategory> = ["control", "force", "damage", "utility", "darkArts"];
+
+// Shape only: the host owns the rest (a real base, stat and part names, asset and record paths, text limits) and
+// throws on it, as an older host does for a stat it doesn't know (outOfCombatCooldownRate before ArcaneMP 1.18).
 function normalizeDefinition(raw: unknown, label: string, resource: string): HmpDefinedSpell {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new TypeError(`${label} must be an object`);
     const value = raw as Record<string, unknown>;
@@ -71,7 +74,7 @@ function normalizeDefinition(raw: unknown, label: string, resource: string): Hmp
     // A game name (Bombarda is Spell_Expulso) or a raw lock id would resolve to another spell's lock.
     if (resolveSpell(id)) throw new TypeError(`${label} id '${id}' already names a spell`);
     const definition: HmpDefinedSpell = { id, resource: cleanId(resource, `${label} resource`), base: cleanId(value.base, `${label} base`) };
-    for (const key of ["name", "description", "icon", "incantation"] as const) {
+    for (const key of ["name", "description", "icon", "incantation", "record"] as const) {
         if (value[key] === undefined) continue;
         if (typeof value[key] !== "string") throw new TypeError(`${label} ${key} must be a string`);
         definition[key] = value[key];
@@ -81,9 +84,17 @@ function normalizeDefinition(raw: unknown, label: string, resource: string): Hmp
         const entries = value[key];
         if (!entries || typeof entries !== "object" || Array.isArray(entries)
             || !Object.values(entries).every((entry) => typeof entry === type && (type === "string" || Number.isFinite(entry)))) {
-            throw new TypeError(`${label} ${key} must be an object of ${type === "number" ? "finite numbers" : "spell names"}`);
+            throw new TypeError(`${label} ${key} must be an object of ${type === "number" ? "finite numbers" : "spell names or asset paths"}`);
         }
         definition[key] = { ...entries };
+    }
+    if (value.needsTarget !== undefined) {
+        if (typeof value.needsTarget !== "boolean") throw new TypeError(`${label} needsTarget must be true or false`);
+        definition.needsTarget = value.needsTarget;
+    }
+    if (value.category !== undefined) {
+        if (!CATEGORIES.includes(value.category as HmpDefinedSpellCategory)) throw new TypeError(`${label} category must be one of ${CATEGORIES.join(", ")}`);
+        definition.category = value.category as HmpDefinedSpellCategory;
     }
     return definition;
 }
@@ -113,7 +124,7 @@ function loadConfig(Hmp: HmpLibServer<HmpSpellPlayer>, options: { env?: NodeJS.P
         lessons: [],
         maxCastReportsPerSecond: 12,
         fizzleRefusedCasts: true,
-        castingLock: { enabled: true, aim: true, whileDowned: false, whileHeldBy: [] },
+        castingLock: { enabled: true, aim: true, whileDowned: false, whileHeldBy: [], putOutLumos: false },
         castTargets: { enabled: false, maxDistance: 8000, rangeSlack: 500 },
         speech: { enabled: false, cast: true, maxPerSecond: 2 },
     };
@@ -144,6 +155,7 @@ function loadConfig(Hmp: HmpLibServer<HmpSpellPlayer>, options: { env?: NodeJS.P
         aim: lock.aim !== false,
         whileDowned: lock.whileDowned === true,
         whileHeldBy: [...new Set(lock.whileHeldBy.map((owner, index) => cleanId(owner, `castingLock.whileHeldBy[${index}]`)))],
+        putOutLumos: lock.putOutLumos === true,
     };
     const targets = loaded.castTargets && typeof loaded.castTargets === "object" ? loaded.castTargets : defaults.castTargets;
     const distance = (value: unknown, fallback: number) => Number.isFinite(Number(value)) && Number(value) >= 0 ? Math.min(100000, Number(value)) : fallback;

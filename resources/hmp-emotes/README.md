@@ -60,8 +60,58 @@ stored in `hmp_emote_aliases` with the editor's account ID and update time. Favo
 under the `hmp-emotes:favorites` core metadata key and capped to keep event payloads below the Framework
 limit.
 
+`menuKey` gives the menu a key, named as `Key.bind` names keys; `""`, the default, gives it none and only
+the commands open it. On ArcaneMP `1.18` or newer the key is an **Open the emote menu** row of the game's
+Controls page (group **Emotes**), through `hmp-lib`'s shortcuts, with `menuKey` as its default, so players
+can rebind it; an older host binds `menuKey` with `Key.bind`. A press asks the server, which opens the menu
+as `/emote menu` does, rate-limited with the menu's other requests:
+
+```json
+{
+  "menuKey": "o"
+}
+```
+
+Pick a key the game leaves free: the game still sees the key too.
+
 Environment overrides are `HMP_EMOTES_CONFIG`, `HMP_EMOTES_COMMAND`, `HMP_EMOTES_ENABLED`,
-`HMP_EMOTES_ALLOW_ALL`, and `HMP_EMOTES_UI_URL`. `HMP_EMOTES_BROWSE_UNALIASED` and the equivalent
+`HMP_EMOTES_ALLOW_ALL`, `HMP_EMOTES_UI_URL`, `HMP_EMOTES_MENU_KEY`, and `HMP_EMOTES_WHEEL` (`wheel.enabled`).
+
+## Emote wheel
+
+On ArcaneMP `1.18` or newer a player's first eight favourites fill the game's own radial wheel
+(`EmoteWheel`), the one its item button opens, with its stick or cursor selection and sounds. Holding the
+wheel key opens it and letting go picks the highlighted slot. The key is an **Emote wheel (hold)** row of
+the game's Controls page (group **Emotes**), `K` by default, which players can rebind there. The game keeps
+a player's keys for these rows on their machine, not with their account.
+
+Only favourites the player may play go on the wheel, as the menu offers them: rows with a server alias,
+or any row under `allowAll` or for a member of an `editorGroups` group. Each slot shows the alias, or the
+name an allowed row would get. The slots carry no animation, so the game plays nothing itself when one is
+picked: the client sends the slot's number and the name its wheel showed there, and the server plays what
+it put in that slot, after checking again that emotes and the wheel are on, that the slot still holds that
+emote and that the player may still play it. A wheel that opened before the server filled it again plays
+nothing for a changed slot, and its client gets the current slots. Starring or unstarring an
+emote, an alias change and `hmp:groups:changed` fill the wheel again. A pick goes through the menu's rate
+limit.
+
+```json
+{
+  "wheel": { "enabled": true, "key": "k", "icon": "" }
+}
+```
+
+- `enabled` — `true` by default. The wheel shows nothing until a player holds its key, holds only what
+  that player starred, and every pick is played by the server, so it is on like the menu's other ways to
+  play an emote; `false` sends no slots and binds no key.
+- `key` — the default key, as `Key.bind` names it; `""` binds none. The game still sees the key too:
+  `K` is not one of the game's default keys on foot.
+- `icon` — a row of the game's `UI_DT_Icons` table shown in every slot, `""` (the default) for none. A
+  name the table lacks is refused by the host; the client then shows the slots without an icon and logs
+  one warning.
+
+An older host has no `EmoteWheel`: its client says so when it is ready, the server sends it no slots and
+binds no wheel key, and favourites stay in the menu as before. `HMP_EMOTES_BROWSE_UNALIASED` and the equivalent
 configuration property remain accepted as compatibility names for `allowAll`.
 
 ## Player activities

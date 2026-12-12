@@ -10,6 +10,9 @@ const interact = createInteractClient({
     localPlayer: LocalPlayer,
     game: Game,
     shapes: typeof Shapes === "undefined" ? undefined : Shapes,
+    // With the Controls page (ArcaneMP 1.18 or newer) the prompt names the player's key in their layout; an older host
+    // keeps the plain "F".
+    ...(typeof Keybinds === "undefined" ? {} : { keyLabel: (key: string) => Key.getLabel(key) }),
 });
 
 Exports.register("setEnabled", interact.setEnabled);

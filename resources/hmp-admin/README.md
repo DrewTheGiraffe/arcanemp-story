@@ -166,7 +166,8 @@ No-clip tuning and movement keys can be overridden in the `noclip` object in `da
 visible to other players while flying; a server without `player.setVisible` always does. Set
 `"hideLocal": true` to also hide the admin's body, wand, and held prop on their own screen while
 flying, which keeps the falling animation out of view. It needs HogwartsMP `1.9` or newer
-(`LocalPlayer.setVisibility`) and is restored when no-clip ends.
+(`LocalPlayer.setVisible`, or its older name `setVisibility` before ArcaneMP `1.16`) and is restored when
+no-clip ends.
 
 The protected landing needs HogwartsMP `1.10` or newer for `LocalPlayer.resetFall`. No-clip moves the
 admin in short teleports, and the game skips a landing's fall damage only after a teleport of more
@@ -174,6 +175,12 @@ than 1 m, so it counts the flight as a fall. The landing then reads about the he
 no-clip began plus the real drop, and past 16 m the game kills outright, invulnerable or not. On a host
 without `resetFall`, leaving no-clip on a roof 20 m above where it began, or 10 m up in the air,
 still kills the admin.
+
+The protection holds until the admin has landed and their height has held still for half a second, and
+never longer than 10 seconds, so a step off a ledge into a further fall stays covered. On ArcaneMP `1.17`
+or newer an admin the client reports in the air (`LocalPlayer.isInAir`) is watched from the game's
+`localLanded` event. An older host, and an admin on the ground, mounted, on a broom or in an animal
+form (where the game raises no landing), are watched from the moment no-clip ends.
 
 Revive player is offered while the target is dead and stands them up through the game's own get-up,
 granted with `admin.freeze`. It needs HogwartsMP `1.10` or newer for `player.revive`; on an older host it

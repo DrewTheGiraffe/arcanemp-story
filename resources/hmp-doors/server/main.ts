@@ -3,7 +3,7 @@ import serviceModule = require("./service");
 import type { HmpCore } from "../../hmp-core/types";
 import type { HmpLibServer } from "../../hmp-lib/types";
 import type { HmpDoorPlayer } from "../types";
-import type { DoorUnlockRequest, NativeGateState, NativeServerDoors, NativeServerGates } from "./internal";
+import type { DoorUnlockRequest, GateSolve, NativeGateState, NativeServerDoors, NativeServerGates } from "./internal";
 
 declare const Doors: NativeServerDoors | undefined;
 declare const Gates: NativeServerGates | undefined;
@@ -70,6 +70,8 @@ Events.on("hmp:groups:changed", (change: unknown) => {
 Events.on("doorUnlockRequest", (player: HmpDoorPlayer, door: DoorUnlockRequest) => {
     doors.unlockRequested(player, door).catch((error) => logger.warn(`Could not answer #${player.id}'s unlock request: ${messageOf(error)}`));
 });
+// ArcaneMP 1.17 raises it as a player's own game solves an Arithmancy door; an older host never does.
+Events.on("gateSolved", (player: HmpDoorPlayer, gate: GateSolve) => { doors.gateSolved(player, gate); });
 Events.on("resourceStop", (name?: string) => { if (!name || name === "hmp-doors") doors.stop(); });
 
 async function isAdmin(player: HmpDoorPlayer): Promise<boolean> {
@@ -119,6 +121,8 @@ if (config.enableCommands) Events.on("chatCommand", (player: HmpDoorPlayer, _mes
                 return;
             }
             if (typeof Gates === "undefined") { reply("gateset needs a HogwartsMP host with the server Gates builtin."); return; }
+            // A shared door's own hold goes first, so a staff hold under another case or the actor name is not let go.
+            doors.forgetShared(selector);
             Gates.set(selector, GATE_AXES[verb]);
             const held = Gates.get(selector);
             reply(held ? `held for everyone: ${describeGate(held)}` : `'${selector}' released`);
@@ -151,4 +155,5 @@ if (config.enableCommands) Events.on("chatCommand", (player: HmpDoorPlayer, _mes
     })().catch((error) => { logger.warn(`Door command failed: ${messageOf(error)}`); reply(messageOf(error)); });
 });
 
+if (config.arithmancy.share !== "off" && typeof Gates === "undefined") logger.warn("arithmancy.share needs a HogwartsMP host with the server Gates builtin; every solved door stays in the solver's game");
 logger.info(`Door policy ready with ${config.rules.length} rule(s)`);

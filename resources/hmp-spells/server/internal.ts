@@ -19,6 +19,8 @@ export interface SpellConfig {
         whileDowned: boolean;
         /** Hold owners (player.hold) whose hold also locks casting, such as "hmp-admin". */
         whileHeldBy: string[];
+        /** A lock that begins also puts out the player's lit Lumos with the game's Nox (ArcaneMP 1.18 or newer). */
+        putOutLumos: boolean;
     };
     castTargets: {
         /** Refuse a defined spell's cast whose reported target the server can't reach. Off by default. */
@@ -44,6 +46,11 @@ export interface SpellDependencies<P extends HmpSpellPlayer> {
     definitions?: HostSpellDefinitions | null;
     players(): P[];
     emit?(eventName: string, ...args: unknown[]): unknown;
+    warn?(message: string): void;
+    /** The player kneels near death; no Nox is cast for a lock then. */
+    downed?(player: P): boolean;
+    /** True when the host is known to take the ArcaneMP 1.18 definition fields; a refusal then is never retried without them. */
+    newerDefinitionFields?(): boolean;
     now?: () => number;
 }
 
@@ -55,6 +62,16 @@ export interface SpellService<P extends HmpSpellPlayer> extends HmpSpellsServer<
     forgetPlayer(player: P): void;
     // A client (re)started hmp-spells and holds nothing; re-send any casting lock the server keeps.
     syncCasting(player: P): void;
+    // Whether a reported cast falls in a cooldown the server set, by the spell's path or id or its name.
+    coolingDown(player: P, spell: string, name: string): boolean;
+    // Reads the character's stored cooldowns once, so the server refuses by them.
+    loadCooldowns(player: P): Promise<void>;
+    // The game forgets a cooldown on a rejoin; send the player's character's running ones again.
+    syncCooldowns(player: P): Promise<number>;
+    // The server sent this player Nox a moment ago, so a reported Lumos or Nox cast is that Nox.
+    noxPending(player: P): boolean;
+    // A character was unloaded: end its cooldowns on the client, which the next character would otherwise inherit.
+    releaseCooldowns(player: P, characterId: number): number;
     stop(): void;
 }
 

@@ -7,22 +7,24 @@ import catalogModule = require("../shared/catalog");
 import configModule = require("../server/config");
 import policyModule = require("../server/policy");
 import serviceModule = require("../server/service");
+import cooldownsModule = require("../server/cooldowns");
 import clientModule = require("../client/service");
 import loadoutsModule = require("../shared/loadouts");
 import providersModule = require("../shared/providers");
-import type { HmpSpellCooldown, HmpSpellLoadoutAssignments, HmpSpellRule } from "../types";
+import type { HmpSpellCooldown, HmpSpellLoadoutAssignments, HmpSpellPlayer, HmpSpellRule } from "../types";
 
 const { catalog } = catalogModule;
 const { normalizeDefinition, normalizeLesson, normalizeRule, loadConfig } = configModule;
 const { evaluateRules, ALL_LOCKS } = policyModule;
 const { createSpellService, ASSIGNMENTS_METADATA_KEY, METADATA_KEY } = serviceModule;
+const { createCooldowns } = cooldownsModule;
 const { createSpellClient } = clientModule;
 const { cloneLoadoutAssignments, normalizeLoadoutAssignments, normalizeSlotSpellId } = loadoutsModule;
 const { normalizeProvider, resolveProvidedSpell } = providersModule;
 // The casting lock and target check as a fresh config has them.
 const CAST_DEFAULTS = {
     fizzleRefusedCasts: true,
-    castingLock: { enabled: true, aim: true, whileDowned: false, whileHeldBy: [] as string[] },
+    castingLock: { enabled: true, aim: true, whileDowned: false, whileHeldBy: [] as string[], putOutLumos: false },
     castTargets: { enabled: false, maxDistance: 8000, rangeSlack: 500 },
 };
 const SPEECH_OFF = { enabled: false, cast: true, maxPerSecond: 2 };
@@ -46,7 +48,7 @@ function fakeHost() {
         removed,
         define(input: HogwartsMpSpellDefinitionInput): HogwartsMpSpellDefinitionInfo {
             if (!["Confringo", "Depulso", "Glacius"].includes(input.base)) throw new TypeError(`Spells.define: base '${input.base}' is not a player spell`);
-            const stored = { id: input.id, base: input.base, lock: `Spell_${input.id}`, name: input.name || input.id, description: input.description || "", icon: input.icon || null, incantation: input.incantation || null, stats: { ...input.stats }, parts: { ...input.parts } };
+            const stored = { id: input.id, base: input.base, lock: `Spell_${input.id}`, name: input.name || input.id, description: input.description || "", icon: input.icon || null, incantation: input.incantation || null, stats: { ...input.stats }, parts: { ...input.parts }, needsTarget: input.needsTarget ?? null, category: input.category ?? null, record: input.record ?? null };
             const index = find(input.id);
             if (index >= 0) table[index] = stored;
             else table.push(stored);
@@ -416,6 +418,12 @@ async function run(): Promise<void> {
     assert.throws(() => normalizeDefinition({ id: "Fs", base: "Confringo" }, "definition", "test"), /3-32 characters/);
     assert.throws(() => normalizeDefinition({ id: "Bombarda", base: "Confringo" }, "definition", "test"), /already names a spell/, "a game name would resolve to Spell_Expulso");
     assert.throws(() => normalizeDefinition({ id: "Firestorm", base: "Confringo", stats: { damage: "40" } }, "definition", "test"), /finite numbers/);
+    // The newer fields pass through as given; the host checks the rest.
+    const shadow = { id: "Shadowbolt", base: "Confringo", category: "darkArts" as const, needsTarget: false, record: "/MyMod/Spells/DA_Shadow.DA_Shadow", stats: { outOfCombatCooldownRate: 1 }, parts: { projectile: "none", onHit: "/Game/VFX/NS_Shadow" } };
+    assert.deepStrictEqual(normalizeDefinition(shadow, "definition", "test"), { ...shadow, resource: "test" });
+    assert.throws(() => normalizeDefinition({ ...shadow, category: "dark" }, "definition", "test"), /category must be one of/);
+    assert.throws(() => normalizeDefinition({ ...shadow, needsTarget: "no" }, "definition", "test"), /needsTarget must be true or false/);
+    assert.throws(() => normalizeDefinition({ ...shadow, record: 5 }, "definition", "test"), /record must be a string/);
     const host = fakeHost();
     host.define({ id: "Mend", base: "Depulso" }); // another resource's, straight through the host
     const definedRules: HmpSpellRule[] = [];
@@ -456,11 +464,15 @@ async function run(): Promise<void> {
     assert.strictEqual(defined.catalog.resolve("Firestorm"), null);
     assert.ok((await definedPolicy()).lockSpells.includes("Spell_Firestorm"), "connected clients keep a removed spell, so it stays re-locked");
     defined.definitions.register({ id: "Frostfire", resource: "hmp-quests", base: "Confringo", parts: { onHit: "Glacius" } });
-    assert.strictEqual(defined.definitions.clear("hmp-quests"), 1);
+    assert.deepStrictEqual([defined.definitions.get("Frostfire")?.category, defined.definitions.get("Frostfire")?.record], [null, null], "unset newer fields read as the base's");
+    defined.definitions.register({ ...shadow, resource: "hmp-quests" });
+    const stored = defined.definitions.get("shadowbolt");
+    assert.deepStrictEqual([stored?.category, stored?.needsTarget, stored?.record, stored?.stats.outOfCombatCooldownRate, stored?.parts.projectile], ["darkArts", false, shadow.record, 1, "none"], "the newer fields reach the host");
+    assert.strictEqual(defined.definitions.clear("hmp-quests"), 2);
     defined.definitions.register({ id: "Icebolt", resource: "hmp-spells", base: "Glacius" });
     assert.strictEqual(defined.status().definitions, 1);
     defined.stop();
-    assert.deepStrictEqual(host.removed, ["Firestorm", "Frostfire", "Icebolt"], "stopping removes what hmp-spells defined, never another resource's");
+    assert.deepStrictEqual(host.removed, ["Firestorm", "Frostfire", "Shadowbolt", "Icebolt"], "stopping removes what hmp-spells defined, never another resource's");
     assert.ok(host.get("Mend"));
     // A host without Spells.define keeps the game's own spells and refuses a definition.
     const older = createSpellService({
@@ -473,6 +485,90 @@ async function run(): Promise<void> {
     assert.deepStrictEqual(older.definitions.list(), []);
     assert.strictEqual(older.catalog.resolve("Firestorm"), null);
     older.stop();
+    // A 1.10-1.15 host's stored definition has no needsTarget, category or record.
+    // It throws on a field it doesn't know; the spell is defined again without the newer ones, with a warning.
+    const legacyHost = fakeHost();
+    const legacyWarnings: string[] = [];
+    const legacyDefine = (input: HogwartsMpSpellDefinitionInput) => {
+        if (input.category !== undefined) throw new TypeError("Spells.define: unknown key 'category'");
+        if (input.stats?.outOfCombatCooldownRate !== undefined) throw new TypeError("Spells.define: unknown stat 'outOfCombatCooldownRate'");
+        const part = Object.entries(input.parts ?? {}).find(([, value]) => value === "none" || String(value).startsWith("/"));
+        if (part) throw new TypeError(`Spells.define: ${part[0]} '${part[1]}' is not a player spell`);
+        const { needsTarget: _target, category: _category, record: _record, ...stored } = legacyHost.define(input);
+        return stored as HogwartsMpSpellDefinitionInfo;
+    };
+    const legacy = createSpellService({
+        core: core as never,
+        config: { command: "spells", enableCommands: true, adminGroups: [], rules: [], definitions: [], lessons: [], maxCastReportsPerSecond: 12, ...CAST_DEFAULTS, speech: SPEECH_OFF },
+        warn: (message) => legacyWarnings.push(message),
+        definitions: {
+            ...legacyHost, define: legacyDefine,
+            get: (id: string) => { const entry = legacyHost.get(id); if (!entry) return null; const { needsTarget, category, record, ...rest } = entry; return rest; },
+            list: () => legacyHost.list().map(({ needsTarget, category, record, ...rest }) => rest as HogwartsMpSpellDefinitionInfo),
+        },
+        players: () => [player],
+    });
+    legacy.definitions.register({ id: "Firestorm", resource: "x", base: "Confringo" });
+    assert.deepStrictEqual([legacy.definitions.get("Firestorm")?.needsTarget, legacy.definitions.get("Firestorm")?.category, legacy.definitions.get("Firestorm")?.record], [null, null, null]);
+    assert.deepStrictEqual(legacyWarnings, [], "a definition the old host knows is defined as it was");
+    legacy.definitions.register({ ...shadow, resource: "x" });
+    const kept = legacyHost.get("Shadowbolt");
+    assert.deepStrictEqual([kept?.category, kept?.needsTarget, kept?.record, kept?.stats, kept?.parts], [null, null, shadow.record, {}, {}], "record stays; the newer fields go");
+    assert.strictEqual(legacyWarnings.length, 1);
+    assert.match(legacyWarnings[0], /Shadowbolt' without category, needsTarget, stats\.outOfCombatCooldownRate, parts\.projectile, parts\.onHit, which this host refused/);
+    assert.throws(() => legacy.definitions.register({ id: "Icebolt", resource: "x", base: "Typo", category: "force" }), /not a player spell/, "a definition the stripped retry can't save still throws");
+    assert.throws(() => legacy.definitions.register({ id: "Icebolt", resource: "x", base: "Typo" }), /not a player spell/, "nothing to strip, the host's error stands");
+    legacy.stop();
+    // A refusal about something else is never retried: not on a host that takes the fields, nor one that names no
+    // field the retry would drop.
+    for (const takesNewer of [true, false]) {
+        const currentHost = fakeHost();
+        const currentWarnings: string[] = [];
+        const current = createSpellService({
+            core: core as never,
+            config: { command: "spells", enableCommands: true, adminGroups: [], rules: [], definitions: [], lessons: [], maxCastReportsPerSecond: 12, ...CAST_DEFAULTS, speech: SPEECH_OFF },
+            warn: (message) => currentWarnings.push(message),
+            newerDefinitionFields: () => takesNewer,
+            definitions: {
+                ...currentHost,
+                define: (input: HogwartsMpSpellDefinitionInput) => {
+                    if (input.parts?.projectile === "FiendFyre") throw new TypeError(`Spells.define: projectile 'FiendFyre' is not a player spell (or "none", or an asset path)`);
+                    return currentHost.define(input);
+                },
+            },
+            players: () => [player],
+        });
+        assert.throws(() => current.definitions.register({ id: "Hellfire", resource: "x", base: "Confringo", category: "darkArts", parts: { projectile: "FiendFyre", muzzle: "none" } }), /'FiendFyre' is not a player spell/);
+        assert.strictEqual(currentHost.get("Hellfire"), null, "it does not go live without its newer fields");
+        assert.deepStrictEqual(currentWarnings, []);
+        current.stop();
+    }
+
+    // A host that stores a definition in the 1.18 shape takes the newer fields, even when nothing else shows it yet: a
+    // refused value among them refuses the spell, rather than defining it without them.
+    const shapedHost = fakeHost();
+    const shapedWarnings: string[] = [];
+    const shaped = createSpellService({
+        core: core as never,
+        config: { command: "spells", enableCommands: true, adminGroups: [], rules: [], definitions: [], lessons: [], maxCastReportsPerSecond: 12, ...CAST_DEFAULTS, speech: SPEECH_OFF },
+        warn: (message) => shapedWarnings.push(message),
+        newerDefinitionFields: () => false,
+        definitions: {
+            ...shapedHost,
+            define: (input: HogwartsMpSpellDefinitionInput) => {
+                if (input.parts?.muzzle?.startsWith("/")) throw new TypeError(`Spells.define: muzzle '${input.parts.muzzle}' is not an effect asset`);
+                return shapedHost.define(input);
+            },
+        },
+        players: () => [],
+    });
+    assert.throws(() => shaped.definitions.register({ id: "Sparkler", resource: "x", base: "Confringo", category: "utility", parts: { muzzle: "/Game/Typo/NS_Spark" } }), /is not an effect asset/);
+    assert.deepStrictEqual([shapedHost.get("Sparkler"), shapedHost.removed], [null, ["Sparkler"]], "the stripped one does not stay");
+    shaped.definitions.register({ id: "Moonbeam", resource: "x", base: "Glacius", category: "utility" });
+    assert.throws(() => shaped.definitions.register({ id: "Sparkler", resource: "x", base: "Confringo", parts: { muzzle: "/Game/Typo/NS_Spark" } }), /is not an effect asset/);
+    assert.deepStrictEqual(shapedHost.removed, ["Sparkler"], "a stored one in that shape keeps it from being tried at all");
+    assert.deepStrictEqual(shapedWarnings, []);
+    shaped.stop();
 
     // A lesson gates a grant: only the pending offer's own completed result grants its spell, and
     // only to the character it was offered to.
@@ -655,6 +751,187 @@ async function run(): Promise<void> {
     learner.stop();
     client.stop();
     assert.deepStrictEqual(policies.at(-1), { ids: [], loadouts: -1, relock: [] });
+
+    // Cooldowns: the host's goes on the spell bar, and the server keeps its own copy by character and owner.
+    let clock = 10_000;
+    const cooled: string[] = [];
+    const cooler = { id: 9, nickname: "Cooler", emit() {}, setSpellCooldown: (spell: string, seconds: number) => { cooled.push(`${spell} ${seconds}`); } };
+    const timedService = () => createSpellService<HmpSpellPlayer>({
+        core: core as never,
+        config: { command: "spells", enableCommands: true, adminGroups: [], rules: [], definitions: [], lessons: [], maxCastReportsPerSecond: 12, ...CAST_DEFAULTS, speech: SPEECH_OFF },
+        players: () => [cooler], now: () => clock,
+    });
+    const timed = timedService();
+    const arena = { resource: "hmp-arena" };
+    const jail = { resource: "hmp-jail" };
+    hasActiveCharacter = true;
+    activeCharacterId = 51;
+    assert.strictEqual(timed.cooldown(cooler, "Confringo", 10, arena), true);
+    assert.deepStrictEqual(cooled.splice(0), ["Confringo 10"]);
+    assert.throws(() => timed.cooldown(cooler, "", 1, arena), /1-64 characters/);
+    assert.throws(() => timed.cooldown(cooler, "Confringo", 3601, arena), /0 to 3600/);
+    assert.throws(() => timed.cooldown(cooler, "Confringo", 1, { resource: "bad resource" }), /resource is invalid/);
+    assert.strictEqual(timed.coolingDown(cooler, "/Game/Spells/Confringo/DA_ConfringoSpellRecord", "confringo"), false, "a cast already on its way is let through");
+    clock += 1000;
+    assert.strictEqual(timed.coolingDown(cooler, "/Game/Spells/Confringo/DA_ConfringoSpellRecord", "confringo"), true);
+    assert.strictEqual(timed.coolingDown(cooler, "/Game/Spells/Lumos/DA_LumosSpellRecord", "Lumos"), false);
+    timed.cooldown(cooler, "Spell_Wingardium", 5, arena);
+    clock += 1000;
+    assert.strictEqual(timed.coolingDown(cooler, "/Game/Spells/Wingardium/DA_WingardiumSpellRecord", "Wingardium"), true, "a lock id matches the spell's name");
+    timed.cooldown(cooler, "Spell_Wingardium", 0, arena);
+    // Owners stand apart: the host is never given less than another owner still holds.
+    cooled.length = 0;
+    timed.cooldown(cooler, "Apparition", 600, jail);
+    timed.cooldown(cooler, "Apparition", 5, arena);
+    timed.cooldown(cooler, "Apparition", 0, arena);
+    assert.deepStrictEqual(cooled.splice(0), ["Apparition 600", "Apparition 600", "Apparition 600"]);
+    // A rejoin: the game forgot it, so the client gets what is left.
+    timed.forgetPlayer(cooler);
+    assert.strictEqual(await timed.syncCooldowns(cooler), 2);
+    assert.deepStrictEqual(cooled.splice(0).sort(), ["Apparition 600", "Confringo 8"]);
+    activeCharacterId = 52;
+    assert.strictEqual(timed.coolingDown(cooler, "", "Confringo"), false, "another character has its own");
+    // A switch: the client keeps one table, so the last character's cooldowns end there, down to the new one's.
+    cooled.length = 0;
+    assert.strictEqual(timed.releaseCooldowns(cooler, 51), 2);
+    assert.deepStrictEqual(cooled.splice(0).sort(), ["Apparition 0", "Confringo 0"]);
+    timed.cooldown(cooler, "Apparition", 30, jail);
+    cooled.length = 0;
+    timed.releaseCooldowns(cooler, 51);
+    assert.deepStrictEqual(cooled.splice(0).sort(), ["Apparition 30", "Confringo 0"], "the new character's own stands");
+    timed.cooldown(cooler, "Apparition", 0, jail);
+    assert.strictEqual(timed.coolingDown(cooler, "", "Apparition"), false);
+    activeCharacterId = 51;
+    assert.strictEqual(timed.releaseCooldowns(cooler, 99), 0, "a character with none sends nothing");
+    cooled.length = 0;
+    clock += 9000;
+    assert.strictEqual(timed.coolingDown(cooler, "", "Confringo"), false, "a cooldown runs out");
+    // Clearing one owner's: its own, and the game's on the loadout's spells, but never another owner's.
+    metadata.set(`51:${ASSIGNMENTS_METADATA_KEY}`, { version: 2, assignments: [["native:Lumos", "native:Apparition", null, null], ["native:Lumos", null, null, null], [null, null, null, null], ["record:/MyMod/Spells/DA_A.DA_A", null, null, null]] });
+    timed.cooldown(cooler, "Glacius", 20, { resource: "hmp-duels" });
+    cooled.length = 0;
+    assert.strictEqual(await timed.clearCooldowns(cooler, { resource: "hmp-duels" }), 3);
+    assert.deepStrictEqual(cooled.sort(), ["Apparition 591", "Glacius 0", "Lumos 0"], "the jail's Apparition stands");
+    clock += 1000;
+    assert.strictEqual(timed.coolingDown(cooler, "Glacius", "Glacius"), false);
+    assert.strictEqual(timed.coolingDown(cooler, "", "Apparition"), true);
+    // Stored on the character as absolute expiries: a restarted hmp-spells reads them back.
+    await new Promise(setImmediate);
+    assert.deepStrictEqual(metadata.get("51:hmp-spells:cooldowns"), { version: 1, cooldowns: [{ resource: "hmp-jail", spell: "Apparition", until: 10_000 + 2000 + 600_000 }] });
+    timed.stop();
+    const restarted = timedService();
+    assert.strictEqual(restarted.coolingDown(cooler, "", "Apparition"), false, "nothing before the read");
+    await restarted.loadCooldowns(cooler);
+    assert.strictEqual(restarted.coolingDown(cooler, "", "Apparition"), true);
+    cooled.length = 0;
+    assert.strictEqual(await restarted.syncCooldowns(cooler), 1);
+    assert.deepStrictEqual(cooled.splice(0), ["Apparition 590"]);
+    // A host before ArcaneMP 1.18: the server keeps and refuses by its copy, and a clear changes nothing.
+    const olderCooler = { id: 10, nickname: "Older", emit() {} };
+    hasActiveCharacter = false;
+    assert.strictEqual(restarted.cooldown(olderCooler, "Glacius", 20, arena), false);
+    clock += 1000;
+    assert.strictEqual(restarted.coolingDown(olderCooler, "", "Glacius"), true);
+    assert.strictEqual(await restarted.clearCooldowns(olderCooler, arena), 0);
+    assert.strictEqual(restarted.coolingDown(olderCooler, "", "Glacius"), true, "the server's entry stays while the client's could");
+    assert.strictEqual(restarted.cooldown(olderCooler, "Glacius", 0, arena), false);
+    assert.strictEqual(restarted.coolingDown(olderCooler, "", "Glacius"), false);
+    hasActiveCharacter = true;
+    restarted.stop();
+    // putOutLumos asks the client for Nox when a lock begins, but not for a player kneeling near death.
+    let kneeling = false;
+    const noxSent: unknown[] = [];
+    const noxService = createSpellService<HmpSpellPlayer>({
+        core: core as never,
+        config: { command: "spells", enableCommands: true, adminGroups: [], rules: [], definitions: [], lessons: [], maxCastReportsPerSecond: 12, ...CAST_DEFAULTS, castingLock: { ...CAST_DEFAULTS.castingLock, putOutLumos: true }, speech: SPEECH_OFF },
+        players: () => [], downed: () => kneeling,
+    });
+    const lit = { id: 12, nickname: "Lit", emit: (name: string, payload?: unknown) => { if (name === "hmp-spells:casting") noxSent.push(JSON.parse(String(payload)).nox); } };
+    noxService.casting.lock(lit, { resource: "hmp-arena" });
+    noxService.casting.unlock(lit, "hmp-arena");
+    kneeling = true;
+    noxService.casting.lock(lit, { resource: "hmp-arena" });
+    assert.deepStrictEqual(noxSent, [true, undefined, undefined], "only a lock that begins asks for Nox");
+    assert.strictEqual(noxService.noxPending(lit), false, "a client that can't cast Nox opens no window");
+    noxService.stop();
+    // The server's own cast of a game spell: never past a lock or a block, but Nox.
+    const recorder = timedService();
+    const recorded: string[] = [];
+    const caster = { id: 11, nickname: "Caster", emit: (name: string, payload?: unknown) => { if (name === "hmp-spells:cast-record") recorded.push(JSON.parse(String(payload)).spell); } };
+    assert.strictEqual(recorder.castRecord(caster, "Lumos"), true);
+    assert.throws(() => recorder.castRecord(caster, "bad spell"), /short name or a record path/);
+    recorder.casting.lock(caster, { resource: "hmp-arena" });
+    assert.strictEqual(recorder.castRecord(caster, "Accio"), false);
+    assert.strictEqual(recorder.castRecord(caster, "Nox"), true, "putting a light out is no cast the lock keeps");
+    recorder.casting.unlock(caster, "hmp-arena");
+    recorder.casting.block(caster, { resource: "hmp-arena", spells: ["/Game/Spells/Accio/DA_AccioSpellRecord"] });
+    assert.strictEqual(recorder.castRecord(caster, "/Game/Spells/Accio/DA_AccioSpellRecord"), false);
+    assert.deepStrictEqual(recorded, ["Lumos", "Nox"]);
+    // Nox sent to a client that can cast it (ArcaneMP 1.18) opens a short window, for the server's cast checks.
+    const newer = { ...caster, id: 13, setSpellCooldown: () => undefined };
+    assert.strictEqual(recorder.noxPending(caster), false, "an older client's Nox opens none");
+    assert.strictEqual(recorder.noxPending(newer), false);
+    recorder.castRecord(newer, "Nox");
+    assert.strictEqual(recorder.noxPending(newer), true);
+    clock += 1500;
+    assert.strictEqual(recorder.noxPending(newer), false, "and it closes");
+    // Nor past the server's own cooldown, from the moment it is set, by short name or path; nor a block's record by its
+    // short name.
+    assert.strictEqual(recorder.castRecord(caster, "Accio"), false, "the block's record by its short name");
+    recorder.casting.unblock(caster, "hmp-arena");
+    recorded.length = 0;
+    recorder.cooldown(caster, "Accio", 10, arena);
+    assert.strictEqual(recorder.castRecord(caster, "Accio"), false);
+    assert.strictEqual(recorder.castRecord(caster, "/Game/Spells/Accio/DA_AccioSpellRecord.DA_AccioSpellRecord"), false);
+    assert.strictEqual(recorder.castRecord(caster, "Nox"), true);
+    recorder.cooldown(caster, "Accio", 0, arena);
+    recorder.casting.block(caster, { resource: "hmp-arena", id: "dark", spells: ["DA_LumosSpellRecord"] });
+    assert.strictEqual(recorder.castRecord(caster, "Lumos"), false);
+    assert.strictEqual(recorder.castRecord(caster, "Accio"), true);
+    assert.deepStrictEqual(recorded, ["Nox", "Accio"]);
+    recorder.stop();
+    assert.throws(() => recorder.cooldown(cooler, "Glacius", 1, arena), /stopped/);
+
+    // The stored cooldowns: a failed read writes nothing, and an end made before the read landed keeps the stored entry
+    // from coming back.
+    const storedCooldowns = new Map<number, unknown>();
+    const writes: unknown[] = [];
+    let failRead = false;
+    let readGate: Promise<void> | null = null;
+    const keeper = { id: 20, nickname: "Keeper", emit() {} };
+    const store = createCooldowns<HmpSpellPlayer>({
+        now: () => 1_000, resolveLock: (spell) => catalog.resolve(spell), character: () => 61,
+        store: {
+            read: async (characterId) => {
+                if (readGate) await readGate;
+                if (failRead) throw new Error("database away");
+                return storedCooldowns.get(characterId);
+            },
+            write: async (characterId, value) => { writes.push(value); storedCooldowns.set(characterId, value); },
+        },
+        warn: () => {},
+    });
+    storedCooldowns.set(61, { version: 1, cooldowns: [{ resource: "hmp-jail", spell: "Apparition", until: 61_000 }, { resource: "hmp-arena", spell: "Glacius", until: 31_000 }] });
+    failRead = true;
+    store.set(keeper, "Confringo", 10, arena);
+    await new Promise(setImmediate);
+    assert.deepStrictEqual(writes, [], "a failed read writes nothing over what is stored");
+    failRead = false;
+    let openGate: () => void = () => {};
+    readGate = new Promise<void>((resolve) => { openGate = resolve; });
+    const loading = store.load(keeper);
+    store.set(keeper, "Glacius", 0, arena);
+    openGate();
+    await loading;
+    readGate = null;
+    await new Promise(setImmediate);
+    assert.strictEqual(store.coolingDown(keeper, "", "Glacius"), false, "an end before the read stands");
+    assert.strictEqual(store.coolingDown(keeper, "", "Apparition"), true);
+    assert.deepStrictEqual(storedCooldowns.get(61), { version: 1, cooldowns: [
+        { resource: "hmp-arena", spell: "Confringo", until: 11_000 },
+        { resource: "hmp-jail", spell: "Apparition", until: 61_000 },
+    ] }, "the next write keeps the stored ones and the end");
+    store.stop();
 }
 
 run().then(() => console.log("hmp-spells tests passed"));

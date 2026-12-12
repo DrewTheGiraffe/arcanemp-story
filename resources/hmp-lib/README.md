@@ -78,6 +78,45 @@ single underlying key handler while chat/CEF owns input or controls are locked.
 Raw `Key.bind` remains available for non-Foundations resources, but it does not participate in this
 arbitration. Resources included in the Foundations stack should register through `Hmp.input`.
 
+### The game's Controls page
+
+On ArcaneMP `1.18` or newer a shortcut with a `label` becomes a row of the game's own Controls page, under
+the server's name, in a group named by `category` (the resource name when omitted). `key` is then only the
+default: the player rebinds it there like the game's own keys. The game keeps that key on the player's
+machine for this server, not with their account: on another computer they start from the defaults again.
+
+```ts
+Hmp.input.shortcuts.register({
+    resource: "hmp-robes", id: "open-wardrobe", key: "r",
+    label: "Open the wardrobe", category: "Wardrobe",
+    handler: () => Events.emitServer("hmp-robes:open", "{}"),
+});
+```
+
+The host sends a keybind's presses only to the resource that defined it, so `hmp-lib` defines every row
+itself, as `<resource>.<id>`, hears `keybindPressed` and `keybindReleased`, and runs that row's shortcut
+when its `enabled` and `when` allow. The game's Controls page has already matched the press to its row,
+from the player's primary or alternative key, so a row is not ranked by priority against `Key.bind`
+shortcuts: priority ranks `Key.bind` shortcuts on one key against each other, and the player settles which
+rows share a key on the Controls page. A row and a `Key.bind` shortcut on the same key both run, as the
+game's own keys do beside a row. A rebind raises no event:
+`shortcuts.get` and `list` read the player's key when called, so show `get(...).key` (with `Key.getLabel`)
+rather than the default. When the player has left a row on no key `Key.bind` can name, `bound` is `false`
+and `key` is only the default, which fires nothing: show no key then, and don't take it from the game.
+`rebind` changes a row's default; a key the player picked still wins.
+
+Unlabelled shortcuts, a host before `1.18`, and a key the Controls page cannot offer (escape, f9, f12,
+f13 to f24, the wheel, or past the host's 256 rows) stay on `Key.bind` exactly as before. So does a
+shortcut whose `<resource>.<id>` another shortcut already holds as a row (resource `a.b` with id `c`, then resource `a` with id `b.c`).
+Each such labelled shortcut logs a warning that names the key it stays on.
+`status().keybinds` counts the rows defined.
+
+Players change rows only where the game's own Settings let them: its Field Guide, the Settings page and that
+page's keyboard category (PC Control Options). A server whose resources keep the pause menu shut
+(`Game.setPauseMenuEnabled(false)`), the settings page out (`Game.setMenuPageEnabled("settings", false)`) or
+the keyboard category out (`Game.setSettingsCategoryEnabled("keyboard", false)`) leaves its players on the
+defaults. While only the pause menu is held shut, `Game.openMenuPage("settings")` still opens the page.
+
 ## Commands
 
 A router belongs to the consuming resource. Register its `handle` function with `Events` from that

@@ -58,6 +58,10 @@ const repository: ProgressionRepository = {
     dimFlooFlames: async () => 0,
     fieldGuide: async () => null,
     saveFieldGuide: async () => {},
+    saveRows: async () => [],
+    writeSaveRow: async () => true,
+    beacons: async () => [],
+    completeBeacon: async () => true,
 };
 
 const emitted: Array<{ name: string; args: unknown[] }> = [];
@@ -77,7 +81,7 @@ const service = createProgressionService({
         },
     },
     logger: { info() {}, warn(message: string) { warnings.push(message); }, error() {} } as never,
-    config: { enableCommands: true, command: "progression", adminGroups: [], maximumExperience: 1000, maximumTalentPoints: 10, nativeRequestTimeoutMs: 1000, flooFlames: true, fieldGuide: true },
+    config: { enableCommands: true, command: "progression", adminGroups: [], maximumExperience: 1000, maximumTalentPoints: 10, nativeRequestTimeoutMs: 1000, flooFlames: true, fieldGuide: true, gameSave: false, gameSaveLimit: 2000 },
     migrations: [],
 });
 
@@ -162,7 +166,7 @@ async function run(): Promise<void> {
         core: { characters: { active: () => null }, sessions: { all: () => [] } } as never,
         events: { emit: () => undefined },
         logger: { info() {}, warn() {}, error() {} } as never,
-        config: { enableCommands: true, command: "progression", adminGroups: [], maximumExperience: 1000, maximumTalentPoints: 10, nativeRequestTimeoutMs: 1000, flooFlames: true, fieldGuide: true },
+        config: { enableCommands: true, command: "progression", adminGroups: [], maximumExperience: 1000, maximumTalentPoints: 10, nativeRequestTimeoutMs: 1000, flooFlames: true, fieldGuide: true, gameSave: false, gameSaveLimit: 2000 },
         migrations: [],
     });
     await assert.rejects(flaky.start(), /not ready/);

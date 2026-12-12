@@ -33,6 +33,10 @@ const OFFER_REST_MS = 30_000;
 const STALE_VITALS_MS = 1500;
 // The clash point is a float: within this of a wand's end counts as there.
 const RATIO_EPSILON = 1e-6;
+// A key name as Key.bind gives it, which a client reports after a rebind on the game's Controls page.
+const KEY_NAME = /^[a-z0-9_]{1,24}$/;
+// How often one side may report its key in one clash; it only changes its own strip.
+const MAX_KEY_REPORTS = 4;
 
 function number(value: unknown, fallback: number, min: number, max: number, label: string, integer = true): number {
     if (value === undefined || value === null) return fallback;
@@ -107,7 +111,15 @@ interface ClashDependencies<P extends HmpDuelPlayer> {
     clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
 }
 
-interface Side { playerId: number; nickname: string; characterId: number | null; characterName: string | null }
+interface Side {
+    playerId: number; nickname: string; characterId: number | null; characterName: string | null;
+    /**
+     * The key this side's client pushes with, when it reported one other than `pushKey`; "" when its push row sits on no
+     * key it can name.
+     */
+    key: string | null;
+    keyReports: number;
+}
 
 interface Clash {
     sessionId: string;
@@ -129,6 +141,7 @@ interface Clash {
 
 function createClashService<P extends HmpDuelPlayer>(dependencies: Dependencies<P>): HmpDuelClashes<P> & {
     push(player: P): boolean;
+    reportKey(player: P, key: unknown): boolean;
     linkEnded(link: unknown, reason: string): void;
     expired(payload: unknown): Promise<void>;
     died(player: P): Promise<void>;
@@ -208,7 +221,7 @@ function createClashService<P extends HmpDuelPlayer>(dependencies: Dependencies<
         if (!Number.isFinite(ratio)) ratio = 0.5;
         const value = Math.min(1, Math.max(0, viewerIsA ? ratio : 1 - ratio));
         const base = { left: self.characterName || self.nickname, right: other.characterName || other.nickname, value, connected: clash.connectedAt !== null || connected };
-        return result ? { ...base, result, ...(detail ? { detail } : {}) } : { ...base, key: config.pushKey };
+        return result ? { ...base, result, ...(detail ? { detail } : {}) } : { ...base, key: self.key ?? config.pushKey };
     }
 
     function show(clash: Clash): void {
@@ -354,7 +367,7 @@ function createClashService<P extends HmpDuelPlayer>(dependencies: Dependencies<
         const side = (player: P): Side => {
             const character = dependencies.character?.(Number(player.id));
             const valid = character && Number.isSafeInteger(character.id) && character.id > 0;
-            return { playerId: Number(player.id), nickname: player.nickname, characterId: valid ? character.id : null, characterName: valid ? character.name || null : null };
+            return { playerId: Number(player.id), nickname: player.nickname, characterId: valid ? character.id : null, characterName: valid ? character.name || null : null, key: null, keyReports: 0 };
         };
         let link: ClashLink;
         try { link = dependencies.startLink!(a, b, config.maxDistance); }
@@ -475,6 +488,25 @@ function createClashService<P extends HmpDuelPlayer>(dependencies: Dependencies<
     }
 
     /**
+     * The key a player's client pushes with, once the player rebound it on the game's Controls page, or "" when they
+     * left the row on no key the client can name. It changes only what that player's own strip shows; a press counts the
+     * same whichever key sent it.
+     */
+    function reportKey(player: P, raw: unknown): boolean {
+        const id = Number(player.id);
+        const clash = clashes.get(id);
+        if (!clash || clash.done || typeof raw !== "string") return false;
+        const key = raw.trim().toLowerCase();
+        if (key && !KEY_NAME.test(key)) return false;
+        const side = clash.a.playerId === id ? clash.a : clash.b;
+        if ((side.key ?? config.pushKey) === key || side.keyReports >= MAX_KEY_REPORTS) return false;
+        side.keyReports++;
+        side.key = key;
+        showSoon(clash);
+        return true;
+    }
+
+    /**
      * The game ended a link before this service did. For a leaver or a fall the decision waits one tick: the host may
      * raise wandLinkEnded before playerDisconnect or playerDied, and those name who left or fell. Only a clash still
      * undecided then, with nobody visibly gone, is called off.
@@ -553,7 +585,7 @@ function createClashService<P extends HmpDuelPlayer>(dependencies: Dependencies<
             live: new Set(clashes.values()).size, stunned: stuns.size,
         }),
         cooldown: (player: P) => cooldownLeft(Number(player.id)),
-        push, linkEnded, expired, died, disconnected, stop,
+        push, reportKey, linkEnded, expired, died, disconnected, stop,
     });
 }
 

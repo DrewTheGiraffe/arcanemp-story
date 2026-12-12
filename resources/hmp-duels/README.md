@@ -35,6 +35,16 @@ takes it as `hmp-duels`'s own hold, so holds other resources take are left alone
 ends each player can dodge again. This needs HogwartsMP `1.11` or newer for `LocalPlayer.setDodgeEnabled`;
 on an older host duelists can still dodge, and each client logs one warning.
 
+`resetCooldowns` (default `true`) ends both duelists' spell cooldowns as the fight starts, after the
+countdown, so a spell cast before it carries no cooldown into the fight. It is on by default, so a server on
+ArcaneMP `1.18` or newer with `hmp-spells` running gets it without changing anything: each duelist's own client is
+sent 0, through `hmp-spells`'s `clearCooldowns`, for every spell on their saved loadouts and every defined spell
+they may cast. That ends the game's own cooldowns from their casts before the fight, and any cooldown a resource set
+straight through `player.setSpellCooldown`; a cooldown another resource set through `hmp-spells` (a penalty, say)
+stands, and the client is sent what is left of it. A spell on no saved loadout keeps its cooldown. This needs
+`player.setSpellCooldown` (ArcaneMP `1.18`) and a running `hmp-spells`, which `hmp-duels` does not require; without
+either, cooldowns run on into the fight as before. `false` leaves them alone on every host.
+
 Commands (a player id takes a `#`, as in `/duel #5`):
 
 ```text
@@ -91,6 +101,18 @@ Each player sees the clash on `hmp-ui`'s contest strip at the bottom of the scre
 the left, the opponent's on the right, the clash point as a tug bar between them, and under it the push
 key, named by the player's own keyboard layout, or the result and the health it cost. The server drives
 the strip (at most ten updates a second while presses land) and it closes itself after the result.
+
+On ArcaneMP `1.18` or newer the push key is a **Push in a wand clash** row of the game's Controls page
+(group **Duels**), through `hmp-lib`'s shortcuts. The server sends each client its `pushKey` when the
+client is ready, and the row's default is that key from the first join. While clashes are off
+(`clash.enabled` false, or no `WandLink`) there is no row. A player who rebinds it there pushes with their
+own key, which the game keeps on that machine, not with the account. A rebind raises no event, so at each
+clash's start the client reads the key it is on and, when it differs from `pushKey`, tells the server,
+whose strip then shows that key to that player only. When the row sits on no key `Key.bind` can name, the
+strip shows no key and says to bind one under Controls. The server takes a key name of at most 24
+letters, digits or underscores, a few times a clash; it changes nothing but the strip, and a press counts
+the same whichever key sent it. An older host binds `pushKey` through `Key.bind` for each clash and lets
+it go when the clash ends, as before.
 
 The winner's beam surges into the loser, who loses `loserHealthShare` of their maximum health (a quarter
 by default) but never the last point of it: the clash is never lethal. When the clash was pushed out,

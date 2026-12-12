@@ -37,6 +37,9 @@ let hiddenLocally = false;
 let lastTick = 0;
 let flightTimer: ReturnType<typeof setInterval> | null = null;
 let landingTimer: ReturnType<typeof setInterval> | null = null;
+let landingCheck: ReturnType<typeof setTimeout> | null = null;
+let landingCap: ReturnType<typeof setTimeout> | null = null;
+let watchingLanding = false;
 
 let inputFrozen = false;
 
@@ -69,8 +72,10 @@ function setProtected(protectedFromDamage: boolean): void {
 // The platform keeps this choice through respawns and travel, so every way out of no-clip restores it.
 function setLocallyHidden(hidden: boolean): void {
     if (hiddenLocally === hidden) return;
-    try { LocalPlayer.setVisibility(!hidden); }
-    catch (_) { /* hosts before HogwartsMP 1.9 have no self-visibility */ }
+    try {
+        if (typeof LocalPlayer.setVisible === "function") LocalPlayer.setVisible(!hidden);
+        else LocalPlayer.setVisibility(!hidden);
+    } catch (_) { /* hosts before HogwartsMP 1.9 have no self-visibility */ }
     hiddenLocally = hidden;
 }
 
@@ -91,27 +96,55 @@ function getViewYaw(): number {
     return Number.isFinite(yaw) ? yaw : 0;
 }
 
-function stopLandingProtection(): void {
+function clearLandingWatch(): void {
+    watchingLanding = false;
     if (landingTimer) clearInterval(landingTimer);
+    if (landingCheck) clearTimeout(landingCheck);
+    if (landingCap) clearTimeout(landingCap);
     landingTimer = null;
+    landingCheck = null;
+    landingCap = null;
+}
+
+function stopLandingProtection(): void {
+    clearLandingWatch();
     setProtected(false);
 }
 
-function watchForLanding(): void {
-    stopLandingProtection();
-    setProtected(true);
+// null on a host before ArcaneMP 1.17 or without a local pawn.
+function isInAir(): boolean | null {
+    if (typeof LocalPlayer.isInAir !== "function") return null;
+    try { return LocalPlayer.isInAir() === true; }
+    catch (_) { return null; }
+}
+
+// Ends once the height holds still for half a second. localLanded is never raised while mounted, on a broom or in an
+// animal form, and isInAir reads false there, so a player the host does not report in the air is watched this way too.
+function pollForLanding(): void {
+    if (landingTimer) return;
     let lastZ: number | null = null;
     let stableTicks = 0;
-    let elapsed = 0;
     landingTimer = setInterval(() => {
-        elapsed += 100;
         const current = LocalPlayer.getPosition();
         if (current) {
             stableTicks = lastZ !== null && Math.abs(current.z - lastZ) < 2 ? stableTicks + 1 : 0;
             lastZ = current.z;
         }
-        if (stableTicks >= 5 || elapsed >= 10000) stopLandingProtection();
+        if (stableTicks >= 5) stopLandingProtection();
     }, 100);
+}
+
+function watchForLanding(): void {
+    stopLandingProtection();
+    setProtected(true);
+    watchingLanding = true;
+    landingCap = setTimeout(stopLandingProtection, 10000);
+    if (isInAir() === null) { pollForLanding(); return; }
+    // The fall starts once collision is back, so the host is asked after it has had a few frames to begin.
+    landingCheck = setTimeout(() => {
+        landingCheck = null;
+        if (watchingLanding && isInAir() !== true) pollForLanding();
+    }, 250);
 }
 
 function tick(): void {
@@ -150,7 +183,7 @@ function tick(): void {
 function enable(command: NoclipCommand): void {
     const current = LocalPlayer.getPosition();
     if (!current) { Game.notify("No-clip could not start because the local character is unavailable."); return; }
-    if (landingTimer) clearInterval(landingTimer); landingTimer = null;
+    clearLandingWatch();
     movement = command.movement || DEFAULT_MOVEMENT;
     speed = Math.max(100, Number(command.speed) || 4500);
     boost = Math.max(1, Number(command.boost) || 3);
@@ -177,7 +210,7 @@ function disable(): void {
     catch (_) { /* no local pawn while loading */ }
     setLocallyHidden(false);
     if (wasActive) watchForLanding();
-    else if (!landingTimer) setProtected(false);
+    else if (!watchingLanding) setProtected(false);
 }
 
 function stop(): void {
@@ -185,7 +218,7 @@ function stop(): void {
     active = false;
     position = null;
     if (flightTimer) clearInterval(flightTimer); flightTimer = null;
-    if (landingTimer) clearInterval(landingTimer); landingTimer = null;
+    clearLandingWatch();
     try { LocalPlayer.setCollision(true); }
     catch (_) { /* no local pawn while loading */ }
     setLocallyHidden(false);
@@ -207,6 +240,8 @@ Events.on("hmp-admin:noclip", (raw: unknown) => {
     const command = parse<NoclipCommand>(raw, { enabled: false });
     if (command.enabled) enable(command); else disable();
 });
+// ArcaneMP 1.17: from the landing the height is watched, so a step off a ledge into a further fall stays protected.
+Events.on("localLanded", () => { if (watchingLanding) pollForLanding(); });
 Events.on("hmp-admin:freeze", (raw: unknown) => setInputFrozen(parse<{ frozen?: boolean }>(raw, {}).frozen === true));
 Events.on("hmp-admin:silence", () => { Audio.stopAll(); });
 Events.on("hmp-admin:silence-mode", (raw: unknown) => setSilenceMode(parse<{ enabled?: boolean }>(raw, {}).enabled === true));

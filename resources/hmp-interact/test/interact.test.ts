@@ -587,7 +587,7 @@ test("client sits on the server's seat, stands up on F and hands back a seat it 
 /** A service whose moving interactions follow the entities in `live`, as the host's managers list them. */
 function movingSetup(options: { entityPrompts?: boolean; resolver?: boolean } = {}) {
     let clock = 1000;
-    const live = new Map<string, { position: { x: number; y: number; z: number }; virtualWorld?: number }>();
+    const live = new Map<string, { position: { x: number; y: number; z: number }; virtualWorld?: number; handle?: unknown }>();
     const make = (id: number): TestPlayer => ({
         id,
         position: { x: 0, y: 0, z: 0 },
@@ -601,10 +601,11 @@ function movingSetup(options: { entityPrompts?: boolean; resolver?: boolean } = 
     let cleared = false;
     let resolves = 0;
     const warnings: unknown[] = [];
+    const notices: unknown[] = [];
     const service = createInteractService<TestPlayer>({
         core: { characters: { active: () => null }, groups: { has: async () => true } } as never,
         inventory: { inventory: { has: async () => true } } as never,
-        ui: { notify: () => true, context: async () => null, progress: async () => true } as never,
+        ui: { notify: (_player: TestPlayer, value: unknown) => { notices.push(value); return true; }, context: async () => null, progress: async () => true } as never,
         players: () => [first, second],
         events: { emit() {} },
         entities: options.resolver === false ? undefined : { resolve: (kind, id) => { resolves++; return live.get(`${kind}:${id}`) || null; } },
@@ -618,7 +619,7 @@ function movingSetup(options: { entityPrompts?: boolean; resolver?: boolean } = 
         .map((message) => JSON.parse(String(message.payload)) as { near: Array<{ id: string; distance: number }> });
     const snapshot = (player: TestPlayer) => JSON.parse(String(player.messages.filter((message) => message.event === "hmp-interact:snapshot").at(-1)?.payload)) as { interactions: Array<Record<string, unknown>> };
     return {
-        service, first, second, live, near, snapshot, warnings,
+        service, first, second, live, near, snapshot, warnings, notices,
         uses: () => uses, ticks: () => ticks, cleared: () => cleared, resolves: () => resolves,
         handler: () => { uses++; },
         advance(milliseconds: number) { clock += milliseconds; },
@@ -810,6 +811,385 @@ test("a seat keeps the sitter from casting unless it says otherwise, and an olde
     assert.deepStrictEqual(anchors.at(-1), { x: 0, y: 56, z: -90, camera: true }, "a host that refuses the option seats without it");
     assert.strictEqual(normalizeInteraction({ id: "s", resource: "t", label: "Sit", position: { x: 0, y: 0, z: 0 }, seat: { position: { x: 0, y: 0, z: 0 }, seated: false } }).seat?.seated, false);
     assert.strictEqual(normalizeInteraction({ id: "s", resource: "t", label: "Sit", position: { x: 0, y: 0, z: 0 }, seat: { position: { x: 0, y: 0, z: 0 } } }).seat?.seated, undefined);
+    client.stop();
+});
+
+test("normalizes a seat that rides a world object and refuses one the host could not place", () => {
+    const base = { id: "boat.seat", resource: "test", label: "Sit", entity: { kind: "worldObject" as const, id: 5 }, radius: 300 };
+    const normalized = normalizeInteraction({ ...base, seat: { position: { x: 0, y: 40, z: 20 }, yaw: 90, clip: "/Game/Sit.Sit" } });
+    assert.deepStrictEqual(normalized.entity, { kind: "worldObject", id: 5 });
+    assert.deepStrictEqual(normalized.seat?.position, { x: 0, y: 40, z: 20 }, "an offset in the object's frame");
+    assert.strictEqual(normalized.seat?.clip, "/Game/Sit.Sit");
+    assert.throws(() => normalizeInteraction({ ...base, seat: { position: { x: 0, y: 0, z: 0 }, exit: { x: 0, y: 0, z: 0 } } }), /an exit/);
+    assert.throws(() => normalizeInteraction({ ...base, seat: { position: { x: 400, y: 0, z: 0 } } }), /within its radius/);
+    assert.throws(() => normalizeInteraction({ ...base, seat: { position: { x: 0, y: 0, z: 0 }, clip: "Sit" } }), /seat clip/);
+    assert.throws(() => normalizeInteraction({ ...base, entity: { kind: "beast", id: 5 }, seat: { position: { x: 0, y: 0, z: 0 } } }), /a seat/);
+    assert.throws(() => normalizeInteraction({ ...base, object: { model: "/Game/Boat.Boat" }, seat: { position: { x: 0, y: 0, z: 0 } } }), /world object/);
+});
+
+test("rides a world object's seat through the host and frees it only when the host ends the ride", async () => {
+    const state = movingSetup();
+    const boat = { id: 5 };
+    state.live.set("worldObject:5", { position: { x: 100, y: 0, z: 0 }, handle: boat });
+    const calls: unknown[][] = [];
+    const riding = new Set<number>();
+    let refuse = false;
+    for (const player of [state.first, state.second]) {
+        Object.assign(player, {
+            attachTo(object: unknown, options: unknown) { calls.push(["attach", player.id, object, options]); if (refuse) return false; riding.add(player.id); return true; },
+            detach() { calls.push(["detach", player.id]); return riding.delete(player.id); },
+            attachment: () => riding.has(player.id) ? { object: boat } : null,
+        });
+    }
+    const seated = (player: TestPlayer) => player.messages.filter((message) => message.event === "hmp-interact:seat").map((message) => JSON.parse(String(message.payload)));
+    const unseats = (player: TestPlayer) => player.messages.filter((message) => message.event === "hmp-interact:unseat").map((message) => JSON.parse(String(message.payload)).id);
+    state.service.register({
+        id: "boat.seat", resource: "test", label: "Sit", entity: { kind: "worldObject", id: 5 }, radius: 300,
+        seat: { position: { x: 0, y: 40, z: 20 }, yaw: 90, clip: "/Game/Sit.Sit" },
+    });
+    assert.deepStrictEqual(state.snapshot(state.first).interactions.map((entry) => entry.id), ["boat.seat"]);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), true);
+    assert.deepStrictEqual(calls, [["attach", 7, boat, { offset: { x: 0, y: 40, z: 20 }, yaw: 90, pose: "/Game/Sit.Sit" }]]);
+    assert.deepStrictEqual(seated(state.first), [{ id: "boat.seat", ridden: true }], "the client holds no anchor and plays no clip");
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.second, "boat.seat"), false, "one rider per seat");
+
+    assert.strictEqual(state.service.stand(state.first, "boat.seat"), true);
+    assert.deepStrictEqual(calls.at(-1), ["detach", 7]);
+    assert.deepStrictEqual(unseats(state.first), [], "the stand-up only asks: the seat waits for the host");
+    assert.strictEqual(state.service.detached(state.first, 6), false, "another object's ride");
+    assert.strictEqual(state.service.detached(state.first, 5), true);
+    assert.deepStrictEqual(unseats(state.first), ["boat.seat"]);
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.second, "boat.seat"), true);
+    assert.strictEqual(state.service.stand(state.first, "boat.seat"), false, "a stale stand-up frees nothing");
+    assert.deepStrictEqual(unseats(state.first), ["boat.seat", "boat.seat"], "and is answered so the client lets go");
+    assert.strictEqual(state.service.stand(state.second, "boat.seat"), true);
+
+    // A death, a teleport or the object's destruction ends the ride on the host's side.
+    riding.delete(8);
+    assert.strictEqual(state.service.detached(state.second, 5), true);
+    state.advance(1001);
+    refuse = true;
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), false, "a player on a broom cannot ride");
+    assert.deepStrictEqual(seated(state.first).length, 1);
+    refuse = false;
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), true, "the refused seat was handed back");
+    state.service.unregister("boat.seat");
+    assert.deepStrictEqual(calls.at(-1), ["detach", 7], "unregistering takes the rider off");
+    assert.strictEqual(state.service.detached(state.first, 5), false);
+});
+
+test("a rider takes no other seat until the host reports them off, and only their own ride is ended", async () => {
+    const state = movingSetup();
+    const boat = { id: 5 };
+    const broom = { id: 9 };
+    state.live.set("worldObject:5", { position: { x: 100, y: 0, z: 0 }, handle: boat });
+    state.live.set("worldObject:6", { position: { x: 150, y: 0, z: 0 }, handle: { id: 6 } });
+    const rides = new Map<number, { id: number }>();
+    const detaches: number[] = [];
+    for (const player of [state.first, state.second]) {
+        Object.assign(player, {
+            attachTo(object: { id: number }) { rides.set(player.id, object); return true; },
+            detach() { detaches.push(player.id); return rides.delete(player.id); },
+            attachment: () => rides.has(player.id) ? { object: rides.get(player.id) } : null,
+        });
+    }
+    const unseats = (player: TestPlayer) => player.messages.filter((message) => message.event === "hmp-interact:unseat").length;
+    const seat = { position: { x: 0, y: 0, z: 0 } };
+    state.service.register({ id: "boat.seat", resource: "test", label: "Sit", entity: { kind: "worldObject", id: 5 }, radius: 300, seat });
+    state.service.register({ id: "cart.seat", resource: "test", label: "Sit", entity: { kind: "worldObject", id: 6 }, radius: 300, seat });
+    state.service.register({ id: "bench", resource: "test", label: "Sit", position: { x: 0, y: 0, z: 0 }, seat });
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), true);
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.first, "cart.seat"), false, "a rider stands up first");
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.first, "bench"), false);
+    assert.strictEqual(rides.get(7), boat);
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.second, "boat.seat"), false, "the boat seat is still theirs");
+
+    // Another resource carries the rider off on its own object: the seat is dropped, their ride left alone.
+    rides.set(7, broom);
+    assert.strictEqual(state.service.stand(state.first, "boat.seat"), false);
+    assert.deepStrictEqual(detaches, []);
+    assert.strictEqual(rides.get(7), broom);
+    assert.strictEqual(unseats(state.first), 1);
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.second, "boat.seat"), true, "the dropped seat is free");
+    rides.set(8, broom);
+    state.service.unregister("boat.seat");
+    assert.deepStrictEqual(detaches, [], "unregistering never ends a ride it did not start");
+    assert.strictEqual(rides.get(8), broom);
+});
+
+test("never seats a rider whom another resource already carries on its own object", async () => {
+    const state = movingSetup();
+    const broom = { id: 9 };
+    state.live.set("worldObject:5", { position: { x: 100, y: 0, z: 0 }, handle: { id: 5 } });
+    const rides = new Map<number, { id: number }>();
+    const attaches: number[] = [];
+    for (const player of [state.first, state.second]) {
+        Object.assign(player, {
+            attachTo(object: { id: number }) { attaches.push(player.id); rides.set(player.id, object); return true; },
+            detach() { return rides.delete(player.id); },
+            attachment: () => rides.has(player.id) ? { object: rides.get(player.id) } : null,
+        });
+    }
+    let handled = 0;
+    state.service.register({
+        id: "boat.seat", resource: "test", label: "Sit", entity: { kind: "worldObject", id: 5 }, radius: 300,
+        seat: { position: { x: 0, y: 0, z: 0 } },
+        handler: ({ player }) => { handled++; if (player.id === 8) rides.set(8, broom); },
+    });
+    rides.set(7, broom);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), false);
+    assert.deepStrictEqual(attaches, [], "their ride is not moved");
+    assert.strictEqual(rides.get(7), broom);
+    assert.strictEqual(handled, 0, "refused before the handler runs");
+    assert.deepStrictEqual(state.notices, [{ description: DEFAULT_MESSAGES.unavailable, tone: "warning" }]);
+    // Another resource takes the player while the handler runs: the seat is still refused, and handed back.
+    assert.strictEqual(await state.service.trigger(state.second, "boat.seat"), false);
+    assert.deepStrictEqual(attaches, []);
+    assert.strictEqual(rides.get(8), broom);
+    assert.strictEqual(state.notices.length, 2);
+    rides.delete(7);
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), true, "the seat was never taken");
+    assert.deepStrictEqual(attaches, [7]);
+});
+
+test("refuses a dead or mounted rider before the handler and tells a rider the host refused", async () => {
+    const state = movingSetup();
+    state.live.set("worldObject:5", { position: { x: 100, y: 0, z: 0 }, handle: { id: 5 } });
+    let dead = false;
+    let mounted: unknown = null;
+    let refuse = false;
+    const attaches: number[] = [];
+    Object.assign(state.first, {
+        attachTo() { attaches.push(7); return !refuse; },
+        detach: () => true,
+        attachment: () => null,
+        isDead: () => dead,
+        beastSeat: () => mounted,
+    });
+    let handled = 0;
+    state.service.register({
+        id: "boat.seat", resource: "test", label: "Sit", entity: { kind: "worldObject", id: 5 }, radius: 300,
+        seat: { position: { x: 0, y: 0, z: 0 } },
+        handler: () => { handled++; },
+    });
+    const unavailable = { description: DEFAULT_MESSAGES.unavailable, tone: "warning" };
+    dead = true;
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), false);
+    dead = false;
+    mounted = { seat: "rider" };
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), false);
+    assert.strictEqual(handled, 0, "refused before the handler runs");
+    assert.deepStrictEqual(attaches, []);
+    assert.deepStrictEqual(state.notices, [unavailable, unavailable]);
+
+    // A broom only shows when the host refuses the attach, after the handler.
+    mounted = null;
+    refuse = true;
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), false);
+    assert.strictEqual(handled, 1);
+    assert.deepStrictEqual(attaches, [7]);
+    assert.deepStrictEqual(state.notices, [unavailable, unavailable, unavailable]);
+    refuse = false;
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), true, "the seat was handed back");
+});
+
+test("frees a seat whose ride the host ended or moved without a report this resource could match", async () => {
+    const state = movingSetup();
+    const boat = { id: 5 };
+    const broom = { id: 9 };
+    state.live.set("worldObject:5", { position: { x: 100, y: 0, z: 0 }, handle: boat });
+    const rides = new Map<number, { id: number }>();
+    for (const player of [state.first, state.second]) {
+        Object.assign(player, {
+            attachTo(object: { id: number }) { rides.set(player.id, object); return true; },
+            detach: () => rides.delete(player.id),
+            attachment: () => rides.has(player.id) ? { object: rides.get(player.id) } : null,
+        });
+    }
+    const unseats = (player: TestPlayer) => player.messages.filter((message) => message.event === "hmp-interact:unseat").map((message) => JSON.parse(String(message.payload)).id);
+    state.service.register({ id: "boat.seat", resource: "test", label: "Sit", entity: { kind: "worldObject", id: 5 }, radius: 300, seat: { position: { x: 0, y: 0, z: 0 } } });
+
+    // The object is destroyed and the report names no object: the seat waits until the host says they ride nothing.
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), true);
+    assert.strictEqual(state.service.detached(state.first, Number.NaN), false, "still riding: nothing is freed");
+    rides.delete(7);
+    assert.strictEqual(state.service.detached(state.first, Number.NaN), true);
+    assert.deepStrictEqual(unseats(state.first), ["boat.seat"]);
+
+    // Another resource moves the rider onto its own object without a report: the next sitter finds the seat free.
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), true);
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.second, "boat.seat"), false, "taken while they ride it");
+    rides.set(7, broom);
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.second, "boat.seat"), true);
+    assert.deepStrictEqual(unseats(state.first), ["boat.seat", "boat.seat"], "the earlier rider's client lets go");
+    assert.strictEqual(rides.get(7), broom, "their other ride stays");
+    assert.strictEqual(state.service.detached(state.first, 5), false);
+});
+
+test("a replacement that no longer seats the rider on the same object takes them off", async () => {
+    const state = movingSetup();
+    const boat = { id: 5 };
+    state.live.set("worldObject:5", { position: { x: 100, y: 0, z: 0 }, handle: boat });
+    state.live.set("worldObject:6", { position: { x: 100, y: 0, z: 0 }, handle: { id: 6 } });
+    const rides = new Map<number, { id: number }>();
+    const detaches: number[] = [];
+    Object.assign(state.first, {
+        attachTo(object: { id: number }) { rides.set(7, object); return true; },
+        detach() { detaches.push(7); return rides.delete(7); },
+        attachment: () => rides.has(7) ? { object: rides.get(7) } : null,
+    });
+    const unseats = () => state.first.messages.filter((message) => message.event === "hmp-interact:unseat").map((message) => JSON.parse(String(message.payload)).id);
+    const base = { id: "boat.seat", resource: "test", label: "Sit", radius: 300 };
+    state.service.register({ ...base, entity: { kind: "worldObject", id: 5 }, seat: { position: { x: 0, y: 0, z: 0 } } });
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), true);
+    state.service.register({ ...base, label: "Take a seat", entity: { kind: "worldObject", id: 5 }, seat: { position: { x: 0, y: 40, z: 0 } } });
+    assert.deepStrictEqual(detaches, [], "the same object keeps its rider");
+    assert.deepStrictEqual(unseats(), []);
+
+    state.service.register({ ...base, entity: { kind: "worldObject", id: 6 }, seat: { position: { x: 0, y: 0, z: 0 } } });
+    assert.deepStrictEqual(detaches, [7], "another object takes the rider off the first");
+    assert.deepStrictEqual(unseats(), ["boat.seat"]);
+    assert.strictEqual(state.service.detached(state.first, 5), false, "the seat is already free");
+    state.advance(1001);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), true);
+    assert.strictEqual(rides.get(7)?.id, 6);
+
+    state.service.register({ ...base, position: { x: 0, y: 0, z: 0 }, seat: { position: { x: 0, y: 0, z: 0 } } });
+    assert.deepStrictEqual(detaches, [7, 7], "a seat that no longer rides takes the rider off");
+    assert.deepStrictEqual(unseats(), ["boat.seat", "boat.seat"]);
+});
+
+test("a seat on a world object stays inert, with one warning, on a host before ArcaneMP 1.17", async () => {
+    const state = movingSetup();
+    state.live.set("worldObject:5", { position: { x: 0, y: 0, z: 0 }, handle: {} });
+    state.service.register({ id: "boat.seat", resource: "test", label: "Sit", entity: { kind: "worldObject", id: 5 }, seat: { position: { x: 0, y: 0, z: 0 } } });
+    state.service.register({ id: "boat.hail", resource: "test", label: "Hail", entity: { kind: "worldObject", id: 5 }, handler: state.handler });
+    assert.deepStrictEqual(state.snapshot(state.first).interactions.map((entry) => entry.id), ["boat.hail"]);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.seat"), false);
+    state.service.scanEntities();
+    assert.deepStrictEqual(state.near(state.first).at(-1)?.near, [{ id: "boat.hail", distance: 0 }]);
+    state.advance(201);
+    assert.strictEqual(await state.service.trigger(state.first, "boat.hail"), true, "other moving interactions work as before");
+    assert.strictEqual(state.warnings.length, 1);
+});
+
+test("client rides a world object's seat without an anchor and lets go when the server says so", () => {
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const sent: Array<{ event: string; payload: unknown }> = [];
+    const prompts: unknown[][] = [];
+    const calls: unknown[][] = [];
+    let keyHandler: (() => void) | null = null;
+    let clock = 1000;
+    const client = createInteractClient({
+        events: { on: (event, handler) => handlers.set(event, handler), emitServer: (event, payload) => sent.push({ event, payload }) },
+        input: { shortcuts: { register(definition) { keyHandler = () => { if (!definition.when || definition.when()) definition.handler("f", "down"); }; return () => true; } } },
+        hud: { showPrompt: (...args) => prompts.push(["at", ...args]), showPromptOn: (...args) => { prompts.push(["on", ...args]); return true; }, hidePrompt() {} },
+        localPlayer: {
+            getPosition: () => ({ x: 0, y: 0, z: 0 }),
+            anchor: (at) => { calls.push(["anchor", at]); return true; },
+            releaseAnchor: () => { calls.push(["release"]); return true; },
+            playClip: (...args) => { calls.push(["clip", ...args]); return true; },
+        },
+        game: { areControlsLocked: () => false },
+        timers: { setInterval: () => 1 as unknown as ReturnType<typeof setInterval>, clearInterval() {} },
+        now: () => clock,
+    });
+    const stands = () => sent.filter((message) => message.event === "hmp-interact:stand").map((message) => JSON.parse(String(message.payload)).id);
+    const press = () => { clock += 300; (keyHandler as unknown as () => void)(); };
+    const seat = { id: "boat.seat", label: "Sit", entity: { kind: "worldObject", id: 5 }, promptDistance: 300, promptOffsetZ: 110, priority: 0 };
+    client.receiveSnapshot({ revision: 1, interactions: [seat] });
+    assert.strictEqual(handlers.get("hmp-interact:seat")?.({ id: "boat.seat", ridden: true }), true);
+    assert.deepStrictEqual(calls, [], "the host carries and poses the rider");
+    assert.strictEqual(client.status().active, "boat.seat");
+    assert.deepStrictEqual(prompts.at(-1), ["on", "worldObject", 5, "F", "Stand up", 110], "the stand-up prompt rides over the object");
+    press();
+    assert.deepStrictEqual(stands(), ["boat.seat"]);
+    assert.strictEqual(client.status().active, "boat.seat", "still seated until the server answers");
+    handlers.get("anchorReleased")?.("death", { x: 0, y: 0, z: 0 });
+    assert.deepStrictEqual(stands(), ["boat.seat"], "a ride holds no anchor");
+    assert.strictEqual(handlers.get("hmp-interact:unseat")?.({ id: "other" }), false);
+    assert.strictEqual(handlers.get("hmp-interact:unseat")?.(JSON.stringify({ id: "boat.seat" })), true);
+    assert.strictEqual(client.status().active, null, "nothing reported near");
+    assert.deepStrictEqual(calls, []);
+
+    handlers.get("hmp-interact:seat")?.({ id: "boat.seat", ridden: true });
+    client.receiveSnapshot({ revision: 2, interactions: [] });
+    assert.deepStrictEqual(stands(), ["boat.seat", "boat.seat"], "a ride its client no longer lists asks to stand up");
+    assert.strictEqual(handlers.get("hmp-interact:unseat")?.({ id: "boat.seat" }), false, "and is already let go");
+    client.stop();
+});
+
+test("the prompt and the swallowed key follow a key the player rebinds on the Controls page", () => {
+    let key = "f";
+    let registered: { label?: string; category?: string } | null = null;
+    const prompts: unknown[][] = [];
+    const holds: Array<[string, boolean]> = [];
+    const client = createInteractClient({
+        events: { on() {}, emitServer() {} },
+        input: { shortcuts: {
+            register(definition) { registered = definition; return () => true; },
+            get: (id: string, resource?: string) => id === "interact" && resource === "hmp-interact" ? { key } : null,
+        } },
+        hud: { showPrompt: (...args) => prompts.push(args), hidePrompt() {} },
+        localPlayer: { getPosition: () => ({ x: 0, y: 0, z: 0 }) },
+        game: { areControlsLocked: () => false, setKeySwallowed: (pressed: string, swallowed: boolean) => { holds.push([pressed, swallowed]); } },
+        keyLabel: (pressed: string) => pressed === "semicolon" ? ";" : pressed.toUpperCase(),
+        timers: { setInterval: () => 1 as unknown as ReturnType<typeof setInterval>, clearInterval() {} },
+    });
+    assert.deepStrictEqual({ label: registered!.label, category: registered!.category }, { label: "Interact", category: "Interaction" }, "a labelled row on the Controls page");
+    client.receiveSnapshot({ revision: 1, interactions: [{ id: "stall", label: "Stall", position: { x: 0, y: 0, z: 0 }, promptDistance: 100, promptOffsetZ: 50, priority: 0 }] });
+    assert.deepStrictEqual(prompts.at(-1), ["F", "Stall", 0, 0, 50]);
+    // A rebind raises no event: the next scan reads the key and redraws.
+    key = "semicolon";
+    client.scan();
+    assert.deepStrictEqual(prompts.at(-1), [";", "Stall", 0, 0, 50], "the layout's glyph for the rebound key");
+    assert.deepStrictEqual(holds, [["f", true], ["f", false], ["semicolon", true]], "the game gets F back and loses the new key instead");
+    client.stop();
+});
+
+test("a row the player left on no nameable key shows no key and takes none from the game", () => {
+    let bound = true;
+    const prompts: unknown[][] = [];
+    const holds: Array<[string, boolean]> = [];
+    const sent: string[] = [];
+    let handler: (() => unknown) | null = null;
+    let when: (() => boolean) | undefined;
+    const client = createInteractClient({
+        events: { on() {}, emitServer: (name: string) => { sent.push(name); } },
+        input: { shortcuts: {
+            register(definition) { handler = () => definition.handler("f", "down"); when = definition.when; return () => true; },
+            get: () => ({ key: "f", bound }),
+        } },
+        hud: { showPrompt: (...args) => prompts.push(args), hidePrompt() {} },
+        localPlayer: { getPosition: () => ({ x: 0, y: 0, z: 0 }) },
+        game: { areControlsLocked: () => false, setKeySwallowed: (pressed: string, swallowed: boolean) => { holds.push([pressed, swallowed]); } },
+        keyLabel: (pressed: string) => pressed.toUpperCase(),
+        timers: { setInterval: () => 1 as unknown as ReturnType<typeof setInterval>, clearInterval() {} },
+    });
+    client.receiveSnapshot({ revision: 1, interactions: [{ id: "stall", label: "Stall", position: { x: 0, y: 0, z: 0 }, promptDistance: 100, promptOffsetZ: 50, priority: 0 }] });
+    assert.deepStrictEqual([prompts.at(-1)?.[0], holds], ["F", [["f", true]]]);
+    bound = false;
+    client.scan();
+    assert.deepStrictEqual(prompts.at(-1), ["?", "Stall", 0, 0, 50], "the prompt stays, without a key");
+    assert.deepStrictEqual(holds, [["f", true], ["f", false]], "the game gets F back");
+    // A key only the Controls page knows still fires the row.
+    assert.strictEqual(when?.(), true);
+    handler!();
+    assert.deepStrictEqual(sent.filter((name) => name === "hmp-interact:trigger").length, 1);
     client.stop();
 });
 

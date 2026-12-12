@@ -370,6 +370,11 @@ declare global {
         house?: "Gryffindor" | "Hufflepuff" | "Ravenclaw" | "Slytherin" | "Unaffiliated";
         /** Other houses' common rooms this player may enter besides their own; assign [] to take it away. Throws once disconnected. */
         commonRooms?: Array<"Gryffindor" | "Hufflepuff" | "Ravenclaw" | "Slytherin">;
+        /**
+         * Common rooms whose entrance stays shut for this player, their own house's included; wins over `commonRooms`, and
+         * `World.setCommonRoomEntrance("open")` still opens it. Assign [] to lift it. ArcaneMP `1.18` or newer.
+         */
+        commonRoomsBarred?: Array<"Gryffindor" | "Hufflepuff" | "Ravenclaw" | "Slytherin">;
         /** The host's account ID, signed with that account's key; not client-reported. */
         accountId?: string;
         steamId?: string;
@@ -423,6 +428,16 @@ declare global {
         /** Ends the drive as "released", only this owner's when given; false when none matched. */
         stopMoving?(owner?: string): boolean;
         moving?(): HogwartsMpPlayerMoving | null;
+        /**
+         * Rides a world object on every client: `offset` (cm, the object's frame) is where the feet go, `yaw` is against the
+         * object and `pose` an AnimSequence held meanwhile. Ends with detach, the object's destruction, a disconnect, a death
+         * or travel, which playerDetached reports. False on a broom or a beast, dead, or for an object that is gone. ArcaneMP 1.17 or newer.
+         */
+        attachTo?(object: HogwartsMpEntity, options?: { offset?: HogwartsMpVector3; yaw?: number; pose?: string }): boolean;
+        /** Takes this player off the object they ride (playerDetached reports "script"); false when they rode nothing. ArcaneMP 1.17 or newer. */
+        detach?(exit?: { x: number; y: number; z: number; yaw?: number }): boolean;
+        /** The world object this player rides and the offset, or null. ArcaneMP 1.17 or newer. */
+        attachment?(): { object: HogwartsMpEntity; offset: HogwartsMpVector3 } | null;
         location?(): HogwartsMpPlayerLocation | null;
         /** Whether `viewer` sees this player: their setVisibleFor override, else setVisible. True for the player themselves. */
         isVisibleFor?(viewer: HogwartsMpPlayer): boolean;
@@ -434,11 +449,21 @@ declare global {
         getFastTravelEnabled?(): boolean;
         /** Lights Floo flames by FastTravelLocations id on this player's map, for this connection, once their world settles; `false` dims them. Raises no playerFastTravelUnlocked. Throws when not connected. */
         setFastTravelUnlocked?(ids: string | string[], unlocked?: boolean): number;
+        /** Writes one row of the game's misc save data into this player's game, now and after every load, for this connection; null stops writing it. Throws when not connected. ArcaneMP 1.18 or newer. */
+        setSaveData?(owner: string, name: string, value: string | null): void;
+        /** Keeps one of the game's beacons (a Merlin trial, a Levioso statue...) completed in this player's game for this connection; false stops holding it. Throws when not connected. ArcaneMP 1.18 or newer. */
+        setBeaconComplete?(name: string, complete?: boolean): void;
         /** Carries this player's health over map loads; a respawn after a death still starts full. Off by default. */
         setKeepHealthOnTravel?(on: boolean): void;
         getKeepHealthOnTravel?(): boolean;
         /** Stands a kneeling player up now; false when they are not kneeling. A kneel held by `kneelSeconds: 0` waits for this. */
         endKneel?(): boolean;
+        /**
+         * Puts one of this player's spells (as `Spells.loadout()` names it, or a defined spell's id) on cooldown for 0-3600 s
+         * on their own client, replacing one running; 0 ends it. Throws for a name empty or over 64 characters, or seconds out
+         * of range. The client can ignore it, and a rejoin forgets it. ArcaneMP `1.18` or newer.
+         */
+        setSpellCooldown?(spell: string, seconds: number): void;
         /** Takes this player out of player collision (World.setPlayerCollision) or puts them back; server-owned. */
         setCollidable?(collidable: boolean): void;
         /** Whether this player takes part in player collision; true unless setCollidable(false). */
@@ -513,6 +538,12 @@ declare global {
         kill(): void;
         setDisposition(disposition: "hostile" | "friendly"): void;
         forceTarget(playerId: number, holdSeconds?: number, applyTicks?: number): void;
+        /**
+         * Has that player's client run its AI (`ownerId`) while they stay in its world within 400 m; 0 or null gives it
+         * back. False when it is dead or the player is not in its world within 300 m. ArcaneMP 1.18 or newer (the
+         * contract declares it static; it is called on the NPC).
+         */
+        setOwner?(playerId: number | null): boolean;
         /** The virtual world scripts put it in; outside Overland it replicates combined with its map. */
         readonly virtualWorld: number;
         /** Moves it into a world within `map` (a `location().areaId`; left out, its current map). An older host ignores `map`. */
@@ -707,20 +738,45 @@ declare global {
         on(eventName: "playerTeleportComplete", listener: (player: HogwartsMpPlayer, requestId: number, status: number, completion: HogwartsMpTeleportCompletion) => unknown): void;
         on(eventName: "playerMapTravelComplete", listener: (player: HogwartsMpPlayer, requestId: number, status: number, completion: HogwartsMpMapTravelCompletion) => unknown): void;
         on(eventName: "playerHoldEnded", listener: (player: HogwartsMpPlayer, owner: string, reason: string) => unknown): void;
+        /** A player stopped riding a world object (`player.attachTo`); with "objectDestroyed" the object is already gone. ArcaneMP 1.17 or newer. */
+        on(eventName: "playerDetached", listener: (player: HogwartsMpPlayer, object: HogwartsMpEntity, reason: "script" | "objectDestroyed" | "disconnect" | "death" | "teleport") => unknown): void;
         /** A key or Alohomora the player's client refused: on a lock the server holds (`selector`), or one only their policy locks (`selector` empty). */
         on(eventName: "doorUnlockRequest", listener: (player: HogwartsMpPlayer, door: { selector: string; name: string; id: string }) => unknown): void;
+        /**
+         * ArcaneMP `1.17` or newer: a player solved an Arithmancy door in their own game and it opened there only.
+         * `name` may match several placements, `path` this one alone. Client-reported.
+         */
+        on(eventName: "gateSolved", listener: (player: HogwartsMpPlayer, gate: { name: string; path: string }) => unknown): void;
         on(eventName: "playerMoveEnded", listener: (player: HogwartsMpPlayer, owner: string, reason: HogwartsMpPlayerMoveEnd) => unknown): void;
         /** An NPC's path reached `waypoints[index]`, before its wait; `lap` counts completed laps. */
         on(eventName: "npcWaypoint", listener: (npc: HogwartsMpNpc, index: number, lap: number) => unknown): void;
         /** An NPC's path or follow ended; "replaced" is raised before the new path's events. */
         on(eventName: "npcMoveEnded", listener: (npc: HogwartsMpNpc, reason: "arrived" | "stopped" | "replaced" | "unreachable" | "targetGone") => unknown): void;
+        /**
+         * A player's game reported their death. `killerNpcId` (ArcaneMP 1.18 or newer; absent before) is the server NPC
+         * whose hit within the last 10 seconds killed them, null for any other death. Client-reported.
+         */
+        on(eventName: "playerDied", listener: (player: HogwartsMpPlayer, killerNpcId?: number | null) => unknown): void;
+        /** A server NPC's hit cost a player `amount` health (ArcaneMP 1.18 or newer). Client-reported. */
+        on(eventName: "playerDamaged", listener: (player: HogwartsMpPlayer, amount: number, npcId: number, enemyId: string) => unknown): void;
+        /** A player's spell struck a server NPC; `damage` is the caster's game's price for it (ArcaneMP 1.18 or newer). Client-reported. */
+        on(eventName: "npcSpellHit", listener: (casterId: number, npcId: number, spell: string, damage: number) => unknown): void;
         /** Client: the local player's anchor ended, the frame after; `reason` is "script" for a `releaseAnchor`. */
         on(eventName: "anchorReleased", listener: (reason: string, at: HogwartsMpVector3) => unknown): void;
+        /**
+         * Client (ArcaneMP `1.17` or newer): the local player landed after a jump or a fall; `fallCm` is the drop from the
+         * highest point. Never while mounted, on a broom or in an animal form.
+         */
+        on(eventName: "localLanded", listener: (info: { fallCm: number }) => unknown): void;
         on(eventName: "playerLocationChanged", listener: (player: HogwartsMpPlayer, current: HogwartsMpPlayerLocation | null, previous: HogwartsMpPlayerLocation | null) => unknown): void;
         /** A player's own map pick, held until every handler has run; one returning `false` refuses it. */
         on(eventName: "playerFastTravelRequest", listener: (player: HogwartsMpPlayer, request: { destinationId: string; from: "map" }) => boolean | void): void;
         /** A Floo flame the player's own game lit as they found it; not for setFastTravelUnlocked or the flames lit at world load. Client-reported. */
         on(eventName: "playerFastTravelUnlocked", listener: (player: HogwartsMpPlayer, unlock: { destinationId: string }) => unknown): void;
+        /** The player's game wrote a row of its misc save data; not for the rows setSaveData writes. Client-reported. ArcaneMP 1.18 or newer. */
+        on(eventName: "playerSaveDataWritten", listener: (player: HogwartsMpPlayer, owner: string, name: string, value: string) => unknown): void;
+        /** The player's game counts a beacon as completed, including ones already done when their world loaded; not for beacons setBeaconComplete holds. Client-reported. ArcaneMP 1.18 or newer. */
+        on(eventName: "playerBeaconCompleted", listener: (player: HogwartsMpPlayer, name: string) => unknown): void;
         on(eventName: "resourceStop", listener: (name?: string) => unknown): void;
         on(eventName: "pvpDefeat", listener: (victim: HogwartsMpPlayer, killer: HogwartsMpPlayer, kind: "death" | "kneel") => unknown): void;
         on(eventName: "pvpRulesChanged", listener: (rules: HogwartsMpPvpRules) => unknown): void;
@@ -735,6 +791,10 @@ declare global {
          * false refuses it: no prompt, and the interact button does nothing on it. The answer holds until `WorldLoot.refresh()`.
          */
         on(eventName: "worldLootRequest", listener: (loot: HogwartsMpWorldLootInfo) => boolean | void): void;
+        /** Client (ArcaneMP `1.18` or newer): a key this resource defined with `Keybinds.define`, pressed or let go. */
+        on(eventName: "keybindPressed" | "keybindReleased", listener: (id: string) => unknown): void;
+        /** Client (ArcaneMP `1.18` or newer): the local player picked a defined slot of the emote wheel. */
+        on(eventName: "emoteWheelSlotSelected", listener: (selection: HogwartsMpEmoteWheelSelection) => unknown): void;
         on<TArgs extends unknown[]>(eventName: string, listener: (...args: TArgs) => unknown): void;
         onClient<TArgs extends unknown[]>(eventName: string, listener: (player: HogwartsMpPlayer, ...args: TArgs) => unknown): void;
         emit(eventName: string, ...args: unknown[]): unknown;
@@ -1010,6 +1070,11 @@ declare global {
          * per resource and key, dropped when the resource stops and on disconnect. ArcaneMP `1.16` or newer.
          */
         setKeySwallowed?(key: string, swallowed: boolean): void;
+        /**
+         * Puts plain text (at most 65536 characters) on the player's clipboard. False when it could not be written:
+         * another program holds it open, or there is no game window yet. ArcaneMP `1.18` or newer.
+         */
+        setClipboard?(text: string): boolean;
     };
     const Key: {
         bind(key: string, state: "down" | "up" | "both", handler: (key: string, state: "down" | "up") => void): boolean;
@@ -1018,6 +1083,50 @@ declare global {
         isDown(key: string): boolean;
         /** The current keyboard layout's label for a physical key, as `bind` names it (uppercase text or a name such as Enter). Throws for an unknown key. */
         getLabel(key: string): string;
+    };
+    /**
+     * Client (ArcaneMP `1.18` or newer): keys a resource offers on the game's Controls page, where the player rebinds them.
+     * `keybindPressed`/`keybindReleased` name the id and reach only the resource that defined it; a rebind raises nothing.
+     */
+    const Keybinds: {
+        /** Defines or redefines a row; `key` is the default, and the player's pick wins. Throws for escape, f9, f12, f13-f24, the wheel, a field over 64 bytes or a 257th keybind. */
+        define(id: string, options: { label: string; category: string; key: string }): void;
+        undefine(id: string): void;
+        /** The key that fires it now, named as `Key.bind` names keys; null when it sits on nothing `Key.bind` can name. Throws for an id this resource has not defined. */
+        getKey(id: string): string | null;
+    };
+    /** Client: one slot of the emote wheel. Without `animation`, picking it only raises `emoteWheelSlotSelected`. */
+    interface HogwartsMpEmoteWheelSlotDefinition {
+        /** Shown under the wheel while the slot is highlighted, up to 64 characters. */
+        name: string;
+        /** Up to 256 characters. */
+        description?: string;
+        /** A row of the game's icon table (UI_DT_Icons); another name is refused as `unknown-icon`. */
+        icon?: string;
+    }
+    /** Client: a slot the local player picked. */
+    interface HogwartsMpEmoteWheelSelection {
+        readonly slot: number;
+        readonly name: string;
+        /** Whether the slot's animation started. */
+        readonly played: boolean;
+    }
+    /**
+     * Client (ArcaneMP `1.18` or newer): eight slots on the game's own radial wheel, 0 at the top, then clockwise.
+     * Open it on a key's press and close it on its release, as the game does.
+     */
+    const EmoteWheel: {
+        /** Fills or replaces a slot, whoever defined it; takes effect the next time the wheel opens, gone when the resource stops. */
+        define(slot: number, definition: HogwartsMpEmoteWheelSlotDefinition): { readonly ok: boolean; readonly reason: string | null };
+        /** Empties a slot this resource defined; false otherwise. */
+        undefine(slot: number): boolean;
+        /** The defined slots, every resource's. */
+        list(): Array<{ readonly slot: number; readonly name: string; readonly resource: string }>;
+        /** False when it is open already, without a pawn, or while the game's own item wheel is up. */
+        open(): boolean;
+        /** Hides it and, selecting (the default), picks the highlighted slot; the slot picked, or null. */
+        close(options?: { select?: boolean }): number | null;
+        isOpen(): boolean;
     };
     const Hud: {
         showPrompt(key: string, label: string, x: number, y: number, z: number): void;
@@ -1042,6 +1151,10 @@ declare global {
         setCollision(enabled: boolean): boolean;
         /** Shows or hides the local body, wand and held prop on this screen only. Holds through respawns and travel. */
         setVisibility(visible: boolean): boolean;
+        /** The name `setVisibility` has from ArcaneMP `1.16`, which deprecates the old one. */
+        setVisible?(visible: boolean): boolean;
+        /** Whether the local player is off the ground in a jump or a fall; false while mounted, on a broom or in an animal form. ArcaneMP `1.17` or newer. */
+        isInAir?(): boolean;
         clearVelocity(): boolean;
         /** Skips the next landing's fall damage and measures a fall from here, as the game does after a teleport past 1 m. */
         resetFall(): boolean;
@@ -1224,8 +1337,16 @@ declare global {
         description?: string;
         icon?: string;
         incantation?: string;
-        stats?: Partial<Record<"damage" | "objectDamage" | "cooldown" | "range" | "projectileSpeed" | "projectileGravity" | "duration" | "playerDuration" | "chargeTime" | "impulse", number>>;
+        /** `outOfCombatCooldownRate` is ArcaneMP `1.18` or newer. */
+        stats?: Partial<Record<"damage" | "objectDamage" | "cooldown" | "range" | "projectileSpeed" | "projectileGravity" | "duration" | "playerDuration" | "chargeTime" | "impulse" | "outOfCombatCooldownRate", number>>;
+        /** A player spell's name; from ArcaneMP `1.18` also `"none"` (not `cast`) or an effect's, or for `cast` an Able ability's, asset path. */
         parts?: Partial<Record<"projectile" | "onHit" | "cast" | "muzzle", string>>;
+        /** ArcaneMP `1.18` or newer: false lets a Crucio, Imperius or Avada Kedavra base cast with nothing locked on. */
+        needsTarget?: boolean;
+        /** ArcaneMP `1.18` or newer: the spell-bar colour and spell-menu tab, nothing it does. */
+        category?: "control" | "force" | "damage" | "utility" | "darkArts";
+        /** ArcaneMP `1.16` or newer: a mod pak's own SpellToolRecord to run, as a plugin-rooted Package.Object path. */
+        record?: string;
     }
     /** A cast's target, client-reported like aimYaw: the entity's kind and network id, or a point no entity owns. */
     interface HogwartsMpSpellCastTarget {
@@ -1247,13 +1368,19 @@ declare global {
         readonly lock: string;
         readonly icon: string | null;
         readonly incantation: string | null;
+        /** null for the base's rule; absent before ArcaneMP `1.18`. */
+        readonly needsTarget?: boolean | null;
+        /** null for the base's; absent before ArcaneMP `1.18`. */
+        readonly category?: HogwartsMpSpellDefinitionInput["category"] | null;
+        /** null for the base's record; absent before ArcaneMP `1.16`. */
+        readonly record?: string | null;
     }
     const Spells: {
         setPolicy(lockIds: string[], bonusLoadouts?: number): void;
         loadout(loadoutIndex?: number): { index: number; current: number; slots: Array<string | null> } | null;
         setLoadoutSlot(slot: number, spellName: string | null, loadoutIndex?: number, emitAssignmentEvent?: boolean): boolean;
         cast(slot: number): { accepted: boolean; slot: number; spellName: string | null; reason: string | null };
-        /** Server: adds or replaces a spell running a player spell's class, on every client now and later. Throws on a bad definition or past 32. */
+        /** Server: adds or replaces a spell running a player spell's class, on every client now and later. Throws on a bad definition or a full table: 32, 128 from ArcaneMP `1.17`. */
         define(definition: HogwartsMpSpellDefinitionInput): HogwartsMpSpellDefinitionInfo;
         /** Server: removes a defined spell for later joiners; connected clients keep it until they reconnect. */
         remove(id: string): boolean;
