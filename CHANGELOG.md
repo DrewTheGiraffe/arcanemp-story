@@ -89,6 +89,13 @@ pre-`1.0.0` policy documented in [COMPATIBILITY.md](COMPATIBILITY.md#version-pol
 
 ### Fixed
 
+- `hmp-core` no longer deletes a character that is still loading. `characters.delete` only refused a
+  character claimed by another session or already active, and a load claims the character before it sets
+  it, so a delete sent right after a select went through: the load then finished and the player played a
+  deleted character whose slot was free again. A delete is now refused with
+  `HMP_CORE_CHARACTER_IN_USE` for as long as a select of that character is running, the unload of the
+  previous character included, and a select that comes while the delete is running is refused with
+  `HMP_CORE_CHARACTER_NOT_FOUND`.
 - `hmp-jobs` pays a salary again once an employer short of Galleons is topped up. The scheduler builds one
   bank reference per pay period, and `hmp-banking` keeps a reference whose transfer failed as failed and
   refuses it from then on, so every later run of that period failed with "already been used" and the

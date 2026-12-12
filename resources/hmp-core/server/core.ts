@@ -112,6 +112,8 @@ function createCore(options: CoreOptions) {
     const characterClaims = new Map<number, HmpCoreSession<Player>>();
     // The select each session is running; a session runs one at a time.
     const selecting = new WeakMap<HmpCoreSession<Player>, PendingSelect>();
+    const deleting = new Set<number>();
+    const loading = (characterId: number) => [...sessionsByPlayer.values()].some((session) => selecting.get(session)?.characterId === characterId);
     // Sessions whose unloadCharacter is still waiting on its hmp:character:unloading handlers.
     const unloading = new WeakSet<HmpCoreSession<Player>>();
     const attempts = new Map<number, symbol>();
@@ -410,6 +412,7 @@ function createCore(options: CoreOptions) {
             if (running.characterId === id) return running.result;
             throw fail("HMP_CORE_CHARACTER_LOADING", "Another character is still loading for this player");
         }
+        if (deleting.has(id)) throw fail("HMP_CORE_CHARACTER_NOT_FOUND", "Character is being deleted");
         const pending: PendingSelect = { characterId: id, result: loadCharacter(player, session, id) };
         selecting.set(session, pending);
         try { return await pending.result; }
@@ -459,10 +462,18 @@ function createCore(options: CoreOptions) {
             throw fail("HMP_CORE_CHARACTER_NOT_FOUND", "Character does not belong to this account");
         }
         if (claimedElsewhere(character.id, session)) throw fail("HMP_CORE_CHARACTER_IN_USE", "Character is active in another session");
-        if (session.character?.id === character.id) await unloadCharacter(player);
-        const deleted = await repository.deleteCharacter(character.id);
-        if (deleted) await emit("hmp:character:deleted", { session, character });
-        return deleted;
+        // A select and a delete each check for the other before their next await, so one of them always gives way.
+        if (loading(character.id)) throw fail("HMP_CORE_CHARACTER_IN_USE", "Character is still loading");
+        if (deleting.has(character.id)) throw fail("HMP_CORE_CHARACTER_IN_USE", "Character is already being deleted");
+        deleting.add(character.id);
+        try {
+            if (session.character?.id === character.id) await unloadCharacter(player);
+            const deleted = await repository.deleteCharacter(character.id);
+            if (deleted) await emit("hmp:character:deleted", { session, character });
+            return deleted;
+        } finally {
+            deleting.delete(character.id);
+        }
     }
 
     function normalizeGroup(grade: number, metadata?: Record<string, unknown>): { grade: number; metadata: Record<string, unknown> } {

@@ -963,3 +963,75 @@ test("puts the proven account ID first and Epic Games last in the default identi
     assert.deepStrictEqual(loadConfig(Hmp, { env: { HMP_CORE_IDENTITY_ORDER: "accountId, epicId" } }).identityOrder, ["accountId", "epicId"]);
 });
 // Source-level TypeScript tests.
+
+test("refuses to delete a character the player is still loading", async () => {
+    const g = gate();
+    g.held.add("hmp:character:loading");
+    const { core, emitted } = setup({}, g.onEmit);
+    await core.start();
+    const owner = player(1, "Owner", { steamId: "100" });
+    await core.connect(owner);
+    const character = await core.characters.create(owner, { name: "Ominis Gaunt" });
+
+    const selecting = core.characters.select(owner, character.id).then(() => "selected", codeOf);
+    await until(() => g.pending.length === 1, "the load");
+    const deleting = await core.characters.delete(owner, character.id).then(() => "deleted", codeOf);
+    g.held.clear();
+    g.release();
+
+    assert.strictEqual(deleting, "HMP_CORE_CHARACTER_IN_USE");
+    assert.strictEqual(await selecting, "selected");
+    assert.ok(!emitted.some((event) => event.name === "hmp:character:deleted"), "the loading character was deleted");
+    assert.deepStrictEqual((await core.characters.list(owner)).map((item) => item.id), [character.id]);
+});
+
+test("refuses to delete a character while the previous one is still unloading for it", async () => {
+    const g = gate();
+    const { core, emitted } = setup({}, g.onEmit);
+    await core.start();
+    const owner = player(1, "Owner", { steamId: "100" });
+    await core.connect(owner);
+    const first = await core.characters.create(owner, { name: "Ominis Gaunt" });
+    const second = await core.characters.create(owner, { name: "Sebastian Sallow" });
+    await core.characters.select(owner, first.id);
+    g.held.add("hmp:character:unloading");
+
+    const selecting = core.characters.select(owner, second.id).then(() => "selected", codeOf);
+    await until(() => g.pending.length === 1, "the unload");
+    const deleting = await core.characters.delete(owner, second.id).then(() => "deleted", codeOf);
+    g.held.clear();
+    g.release();
+
+    assert.strictEqual(deleting, "HMP_CORE_CHARACTER_IN_USE");
+    assert.strictEqual(await selecting, "selected");
+    assert.strictEqual(core.characters.active(owner)?.id, second.id);
+    assert.ok(!emitted.some((event) => event.name === "hmp:character:deleted"));
+    assert.strictEqual(await core.characters.delete(owner, second.id), true);
+});
+
+test("does not load a character whose delete is running", async () => {
+    const { core, repository, emitted } = setup();
+    await core.start();
+    const owner = player(1, "Owner", { steamId: "100" });
+    await core.connect(owner);
+    const character = await core.characters.create(owner, { name: "Ominis Gaunt" });
+
+    const deleteCharacter = repository.deleteCharacter.bind(repository);
+    let finishDelete = () => {};
+    const written = new Promise<void>((resolve) => { finishDelete = resolve; });
+    let writing = false;
+    repository.deleteCharacter = async (id: number) => {
+        writing = true;
+        await written;
+        return deleteCharacter(id);
+    };
+    const deleting = core.characters.delete(owner, character.id);
+    await until(() => writing, "the delete");
+    const selecting = core.characters.select(owner, character.id).then(() => "selected", codeOf);
+    finishDelete();
+
+    assert.strictEqual(await deleting, true);
+    assert.strictEqual(await selecting, "HMP_CORE_CHARACTER_NOT_FOUND");
+    assert.ok(!emitted.some((event) => event.name === "hmp:character:loaded"), "a deleted character was loaded");
+    assert.strictEqual(core.characters.active(owner), null);
+});
